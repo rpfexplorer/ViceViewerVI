@@ -3,6 +3,8 @@
 Vice Viewer VI opens and explores PS5 RPF9 archives. It reads the archives straight from
 the game folder, in place, and never writes to them.
 
+![Vice Viewer VI showing a texture dictionary](docs/screenshot.png)
+
 ## What you need
 
 - Windows 10 or 11, 64-bit.
