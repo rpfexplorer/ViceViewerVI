@@ -1,0 +1,6 @@
+bin/
+obj/
+src/names.txt
+settings.json
+errors.log
+*.7z

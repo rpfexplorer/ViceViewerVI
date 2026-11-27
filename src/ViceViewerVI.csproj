@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>false</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ViceViewerVI</AssemblyName>
+    <RootNamespace>ViceViewerVI</RootNamespace>
+    <Product>Vice Viewer VI (PS5 RPF9 archives)</Product>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- framework-dependent: runs on the installed .NET 8 desktop runtime, no runtime packs downloaded -->
+    <SelfContained>false</SelfContained>
+    <Optimize>true</Optimize>
+    <Version>0.1.0</Version>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <!-- find in files parses records on every core: workstation GC made the workers wait on each other (data.rpf 16-30 s, 5-8 s with it) -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <!-- DATAS: server GC that grows its heap count with the load, so an idle window stays small -->
+    <GarbageCollectionAdaptationMode>1</GarbageCollectionAdaptationMode>
+  </PropertyGroup>
+
+  <!-- names.txt.gz goes into the exe: no file beside the app. A names.txt rebuilt with the harvest command is gzipped over it. -->
+  <PropertyGroup><NamesGz>names.txt.gz</NamesGz></PropertyGroup>
+  <UsingTask TaskName="GzipFile" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup><Source Required="true" /><Target Required="true" /></ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" /><Using Namespace="System.IO.Compression" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        using (var i = File.OpenRead(Source)) using (var o = File.Create(Target)) using (var z = new GZipStream(o, CompressionLevel.Optimal)) i.CopyTo(z);
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="GzipNames" BeforeTargets="PrepareForBuild" Condition="Exists('names.txt')" Inputs="names.txt" Outputs="$(NamesGz)">
+    <GzipFile Source="names.txt" Target="$(NamesGz)" />
+  </Target>
+  <ItemGroup>
+    <EmbeddedResource Include="$(NamesGz)" LogicalName="names.txt.gz" />
+    <None Remove="names.txt" />
+    <Resource Include="app.ico" />
+    <Resource Include="icon_256.png" />
+    <Resource Include="icon_1024.png" />
+  </ItemGroup>
+
+</Project>
