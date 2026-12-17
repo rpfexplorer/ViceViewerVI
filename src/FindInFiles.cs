@@ -95,7 +95,7 @@ public static class FindInFiles
         {
             var head = new byte[4096];
             int n;
-            try { using var f = File.OpenRead(j.LocalPath); n = f.Read(head, 0, head.Length); } catch { return null; }
+            try { using var f = GameFs.OpenRead(j.LocalPath); n = f.Read(head, 0, head.Length); } catch { return null; }
             return Viewers.Kind(name, head.AsSpan(0, n));
         }
         var e = j.Entry;
@@ -118,7 +118,7 @@ public static class FindInFiles
     // Line by line from the decoded stream; never the whole file in memory. Line numbers as the text viewer counts them.
     static long SearchText(Extractor.Job j, Regex rx, Action<int, string, string, Match> hit, CancellationToken ct)
     {
-        using var s = j.LocalPath != null ? File.OpenRead(j.LocalPath) : j.Archive.OpenDecoded(j.Entry);
+        using var s = j.LocalPath != null ? GameFs.OpenRead(j.LocalPath) : j.Archive.OpenDecoded(j.Entry);
         using var r = new StreamReader(s, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1 << 16);
         int no = 0;
         string? line;
@@ -129,7 +129,7 @@ public static class FindInFiles
             var m = rx.Match(line);
             if (m.Success) hit(no, "", line, m);   // one hit per line; the viewer marks every match
         }
-        return j.LocalPath != null ? new FileInfo(j.LocalPath).Length : j.Entry.Size;
+        return j.LocalPath != null ? GameFs.Length(j.LocalPath) : j.Entry.Size;
     }
 
     // Splits at '\n' only (and drops a trailing '\r'), like TextView.Split, so a hit's line number is the viewer's.
@@ -149,7 +149,7 @@ public static class FindInFiles
     // names of the viewer's XML tab, which RecordLine finds again).
     static long SearchRecords(ExplorerContext ctx, Extractor.Job j, string kind, Regex rx, Action<int, string, string, Match> hit)
     {
-        var data = j.LocalPath != null ? File.ReadAllBytes(j.LocalPath) : j.Archive.ReadDecoded(j.Entry);
+        var data = j.LocalPath != null ? GameFs.ReadAll(j.LocalPath) : j.Archive.ReadDecoded(j.Entry);
         var root = kind == "rbf" ? Rbf.Parse(data) : Pso.Parse(data, ctx.Names.Joaat, ctx.Names.PathOf);
         var path = new List<string>();
         void Walk(RbfNode n)

@@ -134,3 +134,29 @@ public sealed class Fxdb
         return (int)end;
     }
 }
+
+// Effect names by the hash a model's shader stores (joaat of the lowercased name), read once per game folder from the
+// shader library in shaders.rpf. Empty when the folder has none.
+public static class EffectNames
+{
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Dictionary<uint, string>>> All = new(StringComparer.OrdinalIgnoreCase);
+
+    // Effects whose colour map's alpha is coverage (decals, cut-out leaves and grass); other effects keep data there
+    // (standard_dirt: a dirt mask), so they draw opaque.
+    public static bool Blends(string effect) => effect.Contains("decal") || effect.Contains("alpha") || effect.Contains("cutout") || effect.Contains("tree") || effect.Contains("grass");
+
+    public static Dictionary<uint, string> For(CryptoContext crypto, string dump) =>
+        All.GetOrAdd(dump, d => new Lazy<Dictionary<uint, string>>(() => Read(crypto, d))).Value;
+
+    static Dictionary<uint, string> Read(CryptoContext crypto, string dump)
+    {
+        var names = new Dictionary<uint, string>();
+        string rpf = Path.Combine(dump, "shaders.rpf");
+        if (!GameFs.FileExists(rpf)) return names;
+        var a = new Archive(crypto, GameFs.Open(rpf), "shaders.rpf");
+        ulong h = Hashes.Name("shaders/v2/fxdb/sga_ps5_final.fxdb");
+        if (a.Entries.FirstOrDefault(e => e.NameHash == h) is not { } entry) return names;
+        foreach (var ef in Fxdb.Parse(a.ReadDecoded(entry)).Effects) names.TryAdd(Hashes.Joaat(ef.Name), ef.Name);
+        return names;
+    }
+}

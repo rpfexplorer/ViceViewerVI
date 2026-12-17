@@ -47,7 +47,7 @@ public static class Extractor
     // An archive entry, or a loose local file of the dump (LocalPath set; Archive and Entry are null).
     public record Job(Archive Archive, Entry Entry, string Rel, string? LocalPath = null, VirtualItemNode? Item = null)
     {
-        public long Length(bool raw) => Item != null ? Item.Size ?? 0 : LocalPath != null ? new FileInfo(LocalPath).Length : raw ? Entry.OnDisk : Entry.Size;
+        public long Length(bool raw) => Item != null ? Item.Size ?? 0 : LocalPath != null ? GameFs.Length(LocalPath) : raw ? Entry.OnDisk : Entry.Size;
     }
 
     // Expands the selection into (archive, entry, relative path) jobs. Containers export their contents.
@@ -64,7 +64,7 @@ public static class Extractor
                 {
                     // a merged root archive ("<x>.rpf" + "<x>_concat.rpf") exports both files' entries into one folder
                     var archives = an.Archives.Count > 0 ? an.Archives
-                        : an.FilePath != null ? an.FilePaths.Select(p => new Archive(ctx.Crypto, new FileSource(p), Path.GetFileName(p))).ToList()
+                        : an.FilePath != null ? an.FilePaths.Select(p => new Archive(ctx.Crypto, GameFs.Open(p), Path.GetFileName(p))).ToList()
                         : new List<Archive> { an.ParentArchive!.OpenNested(an.Entry!, an.Name) };
                     foreach (var a in archives)
                     {
@@ -77,11 +77,11 @@ public static class Extractor
                 case VirtualItemNode vi: yield return new Job(null!, null!, rel, null, vi); break;
                 case VirtualFolderNode vf: foreach (var j in Expand(ctx, vf.Built, rel)) yield return j; break;
                 case DiskFolderNode d:
-                    foreach (var f in Directory.EnumerateFiles(d.FullPath, "*", SearchOption.AllDirectories).Where(f => !f.EndsWith(".rpf", StringComparison.OrdinalIgnoreCase)))
+                    foreach (var f in GameFs.Files(d.FullPath, "*", recursive: true).Where(f => !f.EndsWith(".rpf", StringComparison.OrdinalIgnoreCase)))
                         yield return new Job(null!, null!, rel + "/" + Path.GetRelativePath(d.FullPath, f).Replace('\\', '/'), f);
                     foreach (var f in Walk.RootArchives(d.FullPath))
                     {
-                        var a = new Archive(ctx.Crypto, new FileSource(f), Path.GetFileName(f));
+                        var a = new Archive(ctx.Crypto, GameFs.Open(f), Path.GetFileName(f));
                         string r = rel + "/" + Path.GetRelativePath(d.FullPath, f).Replace('\\', '/');
                         if (a.Problem != null) throw new InvalidDataException($"{r}: {a.Problem}");
                         foreach (var j in Contents(ctx, a, r)) yield return j;
@@ -142,7 +142,7 @@ public static class Extractor
                 long start = done;
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 if (Directory.Exists(path)) path += "_file";
-                using var src = j.Item != null ? new MemoryStream(j.Item.Read()) : j.LocalPath != null ? File.OpenRead(j.LocalPath) : raw ? j.Archive.OpenRaw(j.Entry) : j.Archive.OpenDecoded(j.Entry);
+                using var src = j.Item != null ? new MemoryStream(j.Item.Read()) : j.LocalPath != null ? GameFs.OpenRead(j.LocalPath) : raw ? j.Archive.OpenRaw(j.Entry) : j.Archive.OpenDecoded(j.Entry);
                 using (var dst = File.Create(path))
                 {
                     int n;

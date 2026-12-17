@@ -1,7 +1,7 @@
-# Vice Viewer VI 0.1
+# Vice Viewer VI 0.2
 
 Vice Viewer VI opens and explores PS5 RPF9 archives. It reads the archives straight from
-the game folder, in place, and never writes to them.
+the game folder, or from the game packed as one `.zar` file, in place, and never writes to them.
 
 ![Vice Viewer VI showing a texture dictionary](docs/screenshot.png)
 
@@ -9,14 +9,16 @@ the game folder, in place, and never writes to them.
 
 - Windows 10 or 11, 64-bit.
 - The [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (x64).
-- A PS5 game folder with a **decrypted `eboot.bin`** and its `.rpf` archives.
+- A PS5 game folder with a **decrypted `eboot.bin`** and its `.rpf` archives, or the same folder packed as one
+  ZArchive (`.zar`) file. When `eboot.bin` is the signed one, the app uses a decrypted `eboot*.bin` beside it.
 
-The app ships no keys. It reads them from the game's own `eboot.bin` when it starts.
+The app ships no keys. It finds them in the game's own `eboot.bin` when it starts, by their shape and by the code that
+uses them, so every game version works without an update (checked on 01.002.001, 01.002.002 and 01.003.000).
 
 ## Getting started
 
 1. Put `ViceViewerVI.exe` in a folder of its own and start it.
-2. Click **Choose folder →** and pick the game folder: the one that holds `eboot.bin`.
+2. Click **Choose folder →** and pick the game folder (the one that holds `eboot.bin`), or **Open .zar file**.
 3. If something is missing, the start screen tells you what. Otherwise the explorer opens, and it reopens that folder
    the next time you start the app.
 
@@ -34,10 +36,12 @@ Your settings are saved in `settings.json` next to the exe. Use **File > Open ga
 
 ### File names
 
-- About 1.74 million names are built in. 90 % of the entries in nested archives and 7,874 of the 7,890 root entries
-  have a name.
+- About 1.9 million names are built in. 98 % of the entries in nested archives (1,525,464 of 1,552,000) and 7,874
+  of the 7,890 root entries have a name.
 - Each name is confirmed: its 64-bit hash matches the entry. The **Name source** column says where it came from
-  (`eboot.bin`, decoded game files, or the Xbox file lists).
+  (`eboot.bin`, decoded game files, or the OpenVI-CE strings database).
+- Most of the built-in names come from [OpenVI-CE's GTA6-StringsDatabase](https://github.com/OpenVI-CE-Team/GTA6-StringsDatabase),
+  built and maintained by OpenVI-CE. See **Help > About**.
 - Entries with no known name are listed under `(unnamed)` by their hash, with an extension guessed from their
   contents.
 
@@ -62,12 +66,24 @@ Your settings are saved in `settings.json` next to the exe. Use **File > Open ga
 - **Textures**: a `#td` texture dictionary opens like a folder of images (BC1 to BC7, BC6H and the plain formats).
   You can preview mips, layers and alpha in the pane. The viewer zooms with the mouse wheel and drags to pan; press 0 to fit
   and 1 for actual size. Save as PNG.
+- **Texture packs**: the world's streamed textures in `data/ttdb/*.ttpf` (about 352,000 in 56 packs) open the same
+  way, one image per texture (its largest level), named where the name list knows the texture. Arrays and cube maps
+  show every slice.
+- **Audio**: an `.awc` sound bank opens like a folder, one `.wav` per sound. Opus sounds play in the pane (Play, Stop)
+  and save as 16-bit WAV at 48 kHz.
+- **Models**: drawables (`#dr`) and fragments (`#ft`) open in a 3D view; a drawable dictionary (`#dd`) opens like a
+  folder, one model per drawable. Drag to turn the model, use the mouse wheel to zoom, and press 0 to reset the view.
+  Pick a level of detail. The view lists the geometries, vertices, triangles and size. Save OBJ writes the shown level
+  of detail with its UVs.
+  With Textures ticked, each part shows its colour map, taken from the texture packs (`data/ttdb`) by the texture names
+  its shader lists. Decals, leaves and grass are drawn see-through where their map's alpha says so (the shader's effect
+  name, read from `shaders.rpf`, says which parts these are). The status line says how many of the used maps were found.
 
 ### Extracting
 
 - Extract a file, a selection, a folder or a whole archive, **decoded** (decompressed and decrypted) or **raw** (as
   stored on disk).
-- Textures export as PNG, in bulk too.
+- Textures export as PNG, in bulk too; the models of a drawable dictionary export as OBJ.
 - The extract window shows from where to where, progress, time left and each file's status, and has *Open folder*
   when done.
 - Drag files from the list into a Windows folder.
@@ -95,19 +111,43 @@ Your settings are saved in `settings.json` next to the exe. Use **File > Open ga
 ## Command line
 
 ```
-ViceViewerVI.exe <game folder>                open that folder, skipping the start screen
+ViceViewerVI.exe <game folder or .zar>        open it, skipping the start screen
 ViceViewerVI.exe --selftest                   check that the archives, names and decoders work (prints PASS)
 ViceViewerVI.exe --find <text> [--scope <address>] [--case] [--word] [--regex]
 ViceViewerVI.exe --extract --address <address> --out <folder> [--raw]
 ViceViewerVI.exe --export-records --archive data.rpf --out <folder> [--json]
 ```
 
-The command line uses the last folder opened in the app. Add `--dump <folder>` to use another one; it is needed
-when no folder was opened yet.
+The command line uses the last folder opened in the app. Add `--dump <folder or .zar>` to use another one; it is
+needed when no folder was opened yet.
 
 ## Not in this version
 
-- The world's textures live in `.ttpf` texture packs, which are not decoded yet. The `#td` dictionaries are decoded.
-- Models, terrain, audio and video have no viewer yet; they can be extracted.
-- About 160,000 nested entries have no name yet.
+- Model textures show the colour map, the dirt layer (rust, grime, moss) and the second layer of the 2-layer shaders
+  (rust, wear, paint over a base; its patches follow the shader's mask texture), both per triangle rather than per
+  vertex, and vehicle tint colours: no normal or specular maps and no lighting from them. The base colour of most
+  props and buildings is tinted by a palette the game fills at run time; the view shows the untinted map (a cargo
+  container shows white). The four-layer terrain shaders show their colour overview. Vehicle parts take their colour from the
+  shader's tint palette, one row per vertex, at a fixed point of the row's ramp; parts on the paint rows (the vehicle's
+  colours, set by the game at run time) show neutral grey. A map that is not in the texture packs leaves its part grey.
+  No skeletons; a fragment shows its main drawable only. Save OBJ
+  writes no materials.
+- Terrain and video have no viewer yet; they can be extracted.
+- Sounds in MP3 or other non-Opus formats (about 2,000 of 1.6 million) are listed but not decoded.
+- About 26,500 nested entries have no name yet.
 - Dark theme only.
+- One texture in the packs (a 256x32 half-float array in `ttdb_graphics.ttpf`) holds more data than its record
+  describes and may show wrong.
+
+## Third-party code
+
+- [ZstdSharp](https://github.com/oleg-st/ZstdSharp) (MIT license) decompresses the blocks of `.zar` files.
+- [Concentus](https://github.com/lostromb/concentus) (BSD 3-Clause license) decodes Opus audio.
+
+The license texts are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+## Credits
+
+File names: [OpenVI-CE (GTA6-StringsDatabase)](https://github.com/OpenVI-CE-Team/GTA6-StringsDatabase). Most of the
+built-in file names come from this database, built and maintained by OpenVI-CE. © 2026 OpenVI-CE. All rights
+reserved. The name list is not covered by this repository's MIT license.

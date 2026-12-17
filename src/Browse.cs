@@ -14,6 +14,8 @@ public static class FileBrowsers
     public static IFileBrowser? For(Entry e) => e.Magic switch
     {
         "SGD5" => new FxdbBrowser(),
+        "ADAT" => new AdatBrowser(),
+        _ when e.ResType == 4 => new DdBrowser(),
         _ => TextureDict.IsTd(e) ? new TdBrowser() : null,
     };
 }
@@ -23,18 +25,19 @@ public sealed class VirtualFolderNode : Node
 {
     readonly Func<VirtualFolderNode, List<Node>> _build;
     readonly string _type;
+    readonly string? _source;
     List<Node>? _built;
     Task? _load;
 
-    public VirtualFolderNode(Node parent, string name, string type, Func<VirtualFolderNode, List<Node>> build)
+    public VirtualFolderNode(Node parent, string name, string type, Func<VirtualFolderNode, List<Node>> build, string? source = null)
     {
-        Parent = parent; Name = name; _type = type; _build = build;
+        Parent = parent; Name = name; _type = type; _build = build; _source = source;
         TreeChildren.Add(new Placeholder());
     }
     public override bool IsContainer => true;
     public override string TypeText => _type;
     public override string Kind => "folder";
-    public override string NameSource => "inside " + FileAncestor()?.Name;
+    public override string NameSource => _source ?? "inside " + FileAncestor()?.Name;
     public List<Node> Built { get { lock (_build) return _built ??= _build(this); } }
     public override Task EnsureLoadedAsync() => _load ??= LoadAsync();
 

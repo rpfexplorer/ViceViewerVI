@@ -42,6 +42,9 @@ public sealed class Entry
     public int Codec;                // 0 stored, 1 deflate
     public int ResType = -1;         // resource type byte, -1 = plain file
     public bool HasFile => OnDisk > 0 || Size > 0 || ResType >= 0;
+    // decoded bytes: a resource is a 16-byte header, the virtual block and the physical block, which the TOC size leaves
+    // the header out of (stored resources take Size + 16 bytes on disk; compressed ones keep the header clear)
+    public long DecodedSize => ResType > 0 ? Size + 16 : Size;
     public bool IsDirectoryLike;     // no file or resource record
     public EncRecord? Enc;
     public bool Signed;
@@ -236,7 +239,7 @@ public sealed class Archive
         if (e.IsDirectoryLike) return new MemoryStream(Array.Empty<byte>(), false);
         if (e.Codec > 1) throw new NotSupportedException($"codec {e.Codec} (only 0 stored and 1 deflate exist)");
         int pre = Prefix(e);
-        long len = e.Codec == 0 && e.Enc == null ? e.Size : e.OnDisk;
+        long len = e.Codec == 0 && e.Enc == null ? e.DecodedSize : e.OnDisk;
         Stream body = new SourceStream(Source, e.Offset + pre, len - pre);
         if (e.Enc != null)
         {
@@ -248,21 +251,27 @@ public sealed class Archive
         if (e.Codec == 1)
         {
             Stream inf = new DeflateStream(body, CompressionMode.Decompress);
-            // the 16-byte prefix of a compressed resource is not part of the content: the inflated stream alone is
-            // exactly the TOC size (checked by --selftest on every archive file)
-            return capped ? new LengthStream(inf, e.Size) : inf;
+            // the inflated stream alone is exactly the TOC size (checked by --selftest on every archive file); a
+            // resource's clear 16-byte prefix is its header and goes in front, as in a stored one
+            if (e.DecodedSize != e.Size)
+            {
+                var head = new byte[pre];
+                using (var h = new SourceStream(Source, e.Offset, pre)) h.ReadExactly(head);
+                inf = new PrefixStream(head, inf);
+            }
+            return capped ? new LengthStream(inf, e.DecodedSize) : inf;
         }
-        return new LengthStream(body, e.Size);
+        return new LengthStream(body, e.DecodedSize);
     }
 
     public byte[] ReadDecoded(Entry e, long max = long.MaxValue)
     {
         using var s = OpenDecoded(e);
-        long n = Math.Min(e.Size, max);
+        long n = Math.Min(e.DecodedSize, max);
         var buf = new byte[n];
         int got = 0;
         while (got < n) { int r = s.Read(buf, got, (int)(n - got)); if (r <= 0) break; got += r; }
-        if (got != n) throw new InvalidDataException($"decoded {got} bytes, TOC says {e.Size}");
+        if (got != n) throw new InvalidDataException($"decoded {got} bytes, expected {n}");
         return buf;
     }
 
@@ -270,7 +279,7 @@ public sealed class Archive
     public Archive OpenNested(Entry e, string name)
     {
         Source s = e.Codec == 0 && e.Enc == null
-            ? new WindowSource(Source, e.Offset, e.Size)
+            ? new WindowSource(Source, e.Offset, e.DecodedSize)
             : new MemorySource(ReadDecoded(e));
         return new Archive(Crypto, s, name, this, e);
     }
@@ -305,6 +314,28 @@ sealed class CtrSpanStream : Stream
 }
 
 // Caps a stream at the TOC size and reports a short stream as an error at its end.
+// Some bytes in front of a stream.
+sealed class PrefixStream : Stream
+{
+    readonly byte[] _head; readonly Stream _in; int _at;
+    public PrefixStream(byte[] head, Stream s) { _head = head; _in = s; }
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+    public override int Read(Span<byte> buf)
+    {
+        if (_at >= _head.Length) return _in.Read(buf);
+        int n = Math.Min(buf.Length, _head.Length - _at);
+        _head.AsSpan(_at, n).CopyTo(buf); _at += n; return n;
+    }
+    protected override void Dispose(bool d) { if (d) _in.Dispose(); base.Dispose(d); }
+    public override bool CanRead => true; public override bool CanSeek => false; public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override long Seek(long o, SeekOrigin so) => throw new NotSupportedException();
+    public override void SetLength(long v) => throw new NotSupportedException();
+    public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
+}
+
 public sealed class LengthStream : Stream
 {
     readonly Stream _in; readonly long _len; long _pos;

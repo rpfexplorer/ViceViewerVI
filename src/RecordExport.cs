@@ -32,8 +32,8 @@ public static class RecordExport
         foreach (var rel in new[] { archiveRel, archiveRel[..^4] + "_concat.rpf" })
         {
             string path = Path.Combine(ctx.DumpFolder, rel);
-            if (rel != archiveRel && !File.Exists(path)) continue;
-            var a = new Archive(ctx.Crypto, new FileSource(path), rel);
+            if (rel != archiveRel && !GameFs.FileExists(path)) continue;
+            var a = new Archive(ctx.Crypto, GameFs.Open(path), rel);
             if (a.Problem != null) throw new InvalidDataException($"{rel}: {a.Problem}");
             jobs.AddRange(Extractor.Contents(ctx, a, Path.GetFileNameWithoutExtension(archiveRel)));
         }

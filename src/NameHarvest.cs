@@ -13,6 +13,7 @@ public static class NameHarvest
     {
         var sw = Stopwatch.StartNew();
         var crypto = new CryptoContext(new Eboot(ebootPath));
+        if (args.Contains("--textures")) return Textures(dump, crypto, outFile, sw);
         // 1. every entry's name hash
         var wanted = new HashSet<ulong>();
         var textEntries = new List<Entry>();
@@ -55,7 +56,7 @@ public static class NameHarvest
             return n;
         }
 
-        Console.WriteLine($"eboot.bin: {Feed(Strings(File.ReadAllBytes(ebootPath)), "eboot.bin strings")} names ({sw.Elapsed.TotalSeconds:F0} s)");
+        Console.WriteLine($"eboot.bin: {Feed(Strings(GameFs.ReadAll(ebootPath)), "eboot.bin strings")} names ({sw.Elapsed.TotalSeconds:F0} s)");
         for (int i = 0; i < args.Length - 1; i++)
             if (args[i] == "--extra")
             {
@@ -89,12 +90,55 @@ public static class NameHarvest
         return 0;
     }
 
+    // --harvest --textures: names for the textures of the packs (.ttpf). A pack lists each texture by the hash of its
+    // name, the same hash as entry names; the names are strings in the models, texture dictionaries and materials.
+    static readonly HashSet<int> TextureResources = new() { 2, 3, 4, 5, 11 };
+
+    static int Textures(string dump, CryptoContext crypto, string outFile, Stopwatch sw)
+    {
+        var wanted = new HashSet<ulong>();
+        foreach (var f in GameFs.Files(dump, "*.ttpf", recursive: true))
+            foreach (var t in TexturePack.Read(f)) wanted.Add(t.Hash);
+        var names = new NameDictionary();
+        if (File.Exists(outFile)) names.Load(outFile);
+        int before = wanted.Count(names.Contains);
+        Console.WriteLine($"{wanted.Count:N0} pack textures, {before:N0} named already ({sw.Elapsed.TotalSeconds:F0} s)");
+        var found = new System.Collections.Concurrent.ConcurrentDictionary<ulong, string>();
+        long scanned = 0, failed = 0;
+        Parallel.ForEach(Walk.RootArchives(dump), new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, path =>
+        {
+            foreach (var a in Walk.All(crypto, path, Walk.Rel(dump, path)))
+            {
+                if (a.Problem != null) continue;
+                foreach (var e in a.Entries.Where(e => TextureResources.Contains(e.ResType)))
+                {
+                    byte[] b;
+                    try { b = a.ReadDecoded(e); } catch { Interlocked.Increment(ref failed); continue; }
+                    Interlocked.Increment(ref scanned);
+                    foreach (var str in Strings(b))
+                        foreach (var c in Candidates(str))
+                        {
+                            int dot = c.LastIndexOf('.'), slash = c.LastIndexOf('/');
+                            foreach (var n in dot > slash + 1 ? new[] { c, c[..dot] } : new[] { c })
+                                if (Hashes.Name(n) is var h && wanted.Contains(h)) found.TryAdd(h, n);
+                        }
+                }
+            }
+        });
+        int added = 0;
+        foreach (var kv in found) if (!names.Contains(kv.Key)) added += names.Add(kv.Value, "texture names in models and dictionaries");
+        names.Save(outFile);
+        Console.WriteLine($"{scanned:N0} resources scanned ({failed:N0} not read), {found.Count:N0} pack textures named, {added:N0} new; " +
+                          $"{wanted.Count(names.Contains):N0} of {wanted.Count:N0} named ({sw.Elapsed.TotalSeconds:F0} s); written to {outFile}");
+        return 0;
+    }
+
     // resource types whose data lists other entries by name: manifests, map data, archetypes, lod databases, kits
     static readonly HashSet<int> NamingResources = new() { 1, 73, 74, 76, 111, 113, 75, 69, 70 };
 
     static IEnumerable<string> StringsOfFile(string f)
     {
-        using var s = File.OpenRead(f);
+        using var s = GameFs.OpenRead(f);
         var buf = new byte[64 << 20];
         int n;
         var all = new List<string>();

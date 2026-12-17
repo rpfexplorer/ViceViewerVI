@@ -54,7 +54,7 @@ public sealed class SearchIndex
         {
             if (_cts.IsCancellationRequested) return;
             var stack = new Stack<(Archive a, string addr)>();
-            try { stack.Push((new Archive(_ctx.Crypto, new FileSource(f), Path.GetFileName(f)), Walk.Rel(dump, f))); }
+            try { stack.Push((new Archive(_ctx.Crypto, GameFs.Open(f), Path.GetFileName(f)), Walk.Rel(dump, f))); }
             catch { continue; }
             while (stack.Count > 0)
             {

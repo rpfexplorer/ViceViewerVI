@@ -14,6 +14,7 @@ public sealed class TextureInfo
     public bool SrgbFlag;
     public long DataOffset;      // file offset of the pixels
     public long DataSize;        // bytes the header gives for them
+    public long Object;          // the texture object's offset in the virtual block (what shader slots point at)
     public Bcn.Format? Format => Bcn.Get(Dxgi);
     public bool Volume => Dimension == 3;
     public string DimensionText => Dimension switch { 1 => Depth > 1 ? $"2D array of {Depth}" : "2D", 3 => $"3D, {Depth} slices", _ => $"type {Dimension}, depth {Depth}" };
@@ -25,17 +26,19 @@ public static class TextureDict
 
     public static bool IsTd(Entry e) => e.ResType == 5;
 
-    // d: the decoded resource (16-byte prefix, virtual block, physical block); virtSize: from the resource record.
-    public static List<TextureInfo> Parse(byte[] d, long virtSize)
+    // d: the decoded resource (16-byte prefix, virtual block, physical block); virtSize: from the resource record;
+    // at: where the dictionary sits in the virtual block (0 in a #td, the shader group's +0x08 in a model).
+    public static List<TextureInfo> Parse(byte[] d, long virtSize, long at = 0)
     {
         long V(ulong p) => p >= VirtBase && p < VirtBase + (ulong)virtSize ? (long)(p - VirtBase) + 16 : throw new InvalidDataException($"td: pointer 0x{p:x} is not in the virtual block");
         ulong U64(long o) => BinaryPrimitives.ReadUInt64LittleEndian(d.AsSpan((int)o));
         ushort U16(long o) => BinaryPrimitives.ReadUInt16LittleEndian(d.AsSpan((int)o));
         long phys = 16 + virtSize;
-        int n = U16(16 + 0x38);
+        long root = 16 + at;
+        int n = U16(root + 0x38);
         if (n == 0) return new List<TextureInfo>();   // an empty dictionary (96 bytes, null arrays): ui_hud, ui_startup_textures
-        long hashes = V(U64(16 + 0x20)), texs = V(U64(16 + 0x30));
-        if (U16(16 + 0x28) != n) throw new InvalidDataException("td: hash and texture counts differ");
+        long hashes = V(U64(root + 0x20)), texs = V(U64(root + 0x30));
+        if (U16(root + 0x28) != n) throw new InvalidDataException("td: hash and texture counts differ");
         var list = new List<TextureInfo>(n);
         for (int i = 0; i < n; i++)
         {
@@ -47,6 +50,7 @@ public static class TextureDict
                 Dimension = d[t + 0x3e], Dxgi = d[t + 0x3f], TileMode = d[t + 0x40], Levels = Math.Max(1, d[t + 0x42] & 0x1f),
                 SrgbFlag = (d[t + 0x43] & 0x80) != 0,
                 DataSize = (long)BinaryPrimitives.ReadUInt32LittleEndian(d.AsSpan((int)t + 8)) << 4,
+                Object = t - 16,
             };
             ulong data = U64(t + 0x18);
             x.DataOffset = data >= PhysBase ? phys + (long)(data - PhysBase) : -1;
@@ -62,13 +66,22 @@ public static class TextureDict
         return list;
     }
 
-    // ---------------------------------------------------------------- PS5 4 KB standard swizzle (tile mode 5)
+    // ---------------------------------------------------------------- PS5 standard swizzles: 4 KB (tile mode 5), 64 KB (9)
     // Ported from KytyPS5 src/graphics/guest_gpu/tile.cpp (TileGetTiledTextureLayout, Gen5Standard4KB*OffsetInBlock):
     // the mip tail block comes first, then the larger levels from the smallest up; each level is a grid of 4 KB blocks.
 
     sealed record Mip(long Offset, int Pitch, int Height, bool Tail, int TailX, int TailY);
 
     static readonly (int w, int h)[] Thin4K = { (6, 6), (6, 5), (5, 5), (5, 4), (4, 4) };
+    static readonly (int w, int h)[] Thin64K = { (8, 8), (8, 7), (7, 7), (7, 6), (6, 6) };
+    static readonly (int x, int y)[][] TailThin64K =
+    {
+        new[] { (128, 0), (0, 128), (64, 0), (0, 64), (32, 0), (16, 32), (0, 48), (0, 32), (16, 16), (16, 0), (0, 16), (0, 0) },
+        new[] { (128, 0), (0, 64), (64, 0), (0, 32), (32, 0), (16, 16), (0, 24), (0, 16), (16, 8), (16, 0), (0, 8), (0, 0) },
+        new[] { (64, 0), (0, 64), (32, 0), (0, 32), (16, 0), (8, 16), (0, 24), (0, 16), (8, 8), (8, 0), (0, 8), (0, 0) },
+        new[] { (64, 0), (0, 32), (32, 0), (0, 16), (16, 0), (8, 8), (0, 12), (0, 8), (8, 4), (8, 0), (0, 4), (0, 0) },
+        new[] { (32, 0), (0, 32), (16, 0), (0, 16), (8, 0), (4, 8), (0, 12), (0, 8), (4, 4), (4, 0), (0, 4), (0, 0) },
+    };
     static readonly (int w, int h, int d)[] Thick4K = { (4, 4, 4), (3, 4, 4), (3, 4, 3), (3, 3, 3), (2, 3, 3) };
     static readonly (int x, int y)[][] TailThin4K =
     {
@@ -88,17 +101,22 @@ public static class TextureDict
     static int Ceil(int v, int shift) => (int)(((long)v + (1L << shift) - 1) >> shift);
     static int Align(int v, int a) => (v + a - 1) / a * a;
 
-    static (Mip[] mips, long sliceSize, int bw, int bh, int bd) Layout(int bpe, int width0, int height0, int levels, bool volume)
+    public const int Tile4K = 5, Tile64K = 9;
+    public static bool Tiled(TextureInfo t) => t.TileMode == Tile4K || (t.TileMode == Tile64K && !t.Volume);
+    static int BlockBytes(int tile) => tile == Tile64K ? 65536 : 4096;
+
+    static (Mip[] mips, long sliceSize, int bw, int bh, int bd) Layout(int bpe, int width0, int height0, int levels, bool volume, int tile)
     {
         int log = System.Numerics.BitOperations.TrailingZeroCount(bpe);
         int bw, bh, bd = 1; (int x, int y)[] tail; int wl, hl;
+        bool k64 = tile == Tile64K;
         if (volume) { var t = Thick4K[log]; bw = 1 << t.w; bh = 1 << t.h; bd = 1 << t.d; tail = TailThick4K[log]; wl = bw; hl = bh >> 1; }
-        else { var t = Thin4K[log]; bw = 1 << t.w; bh = 1 << t.h; tail = TailThin4K[log]; wl = bw >> 1; hl = bh; }
+        else { var t = k64 ? Thin64K[log] : Thin4K[log]; bw = 1 << t.w; bh = 1 << t.h; tail = k64 ? TailThin64K[log] : TailThin4K[log]; wl = bw >> 1; hl = bh; }
         int first = levels;
         for (int l = 0; levels > 1 && l < levels; l++)
             if (Ceil(width0, l) <= wl && Ceil(height0, l) <= hl && levels - l <= tail.Length) { first = l; break; }
         var mips = new Mip[levels];
-        long off = first < levels ? 4096 : 0;
+        long off = first < levels ? BlockBytes(tile) : 0;
         for (int l = levels - 1; l >= 0; l--)
         {
             if (l >= first) { var (x, y) = tail[l - first]; mips[l] = new Mip(0, bw, bh, true, x, y); continue; }
@@ -122,6 +140,15 @@ public static class TextureDict
         };
     }
 
+    // 64 KB: the 4 KB swizzle inside, block-address bits 12-15 from Y, X, Y, X (which bit depends on the element size)
+    static readonly int[][] Bits64K = { new[] { 6, 6, 7, 7 }, new[] { 5, 6, 6, 7 }, new[] { 5, 5, 6, 6 }, new[] { 4, 5, 5, 6 }, new[] { 4, 4, 5, 5 } };
+    static uint Offset64K(int x, int y, int bpe)
+    {
+        var s = Bits64K[System.Numerics.BitOperations.TrailingZeroCount(bpe)];
+        uint B(int v, int src, int dst) => (uint)((v >> src) & 1) << dst;
+        return Offset4K(x, y, bpe) ^ B(y, s[0], 12) ^ B(x, s[1], 13) ^ B(y, s[2], 14) ^ B(x, s[3], 15);
+    }
+
     static uint Offset4KVolume(int x, int y, int z, int bpe)
     {
         uint X = (uint)x, Y = (uint)y, Z = (uint)z;
@@ -140,9 +167,9 @@ public static class TextureDict
     public static long StorageSize(TextureInfo t)
     {
         var f = t.Format;
-        if (f == null || t.TileMode != 5) return t.DataSize;
+        if (f == null || !Tiled(t)) return t.DataSize;
         int tw = f.Block ? 4 : 1;
-        var (_, slice, _, _, bd) = Layout(f.BytesPerElement, (t.Width + tw - 1) / tw, (t.Height + tw - 1) / tw, t.Levels, t.Volume);
+        var (_, slice, _, _, bd) = Layout(f.BytesPerElement, (t.Width + tw - 1) / tw, (t.Height + tw - 1) / tw, t.Levels, t.Volume, t.TileMode);
         return slice * (t.Volume ? (t.Depth + bd - 1) / bd : t.Depth);
     }
 
@@ -154,12 +181,13 @@ public static class TextureDict
     public static byte[] Decode(byte[] d, TextureInfo t, int level, int layer, out int w, out int h, bool srgbHdr = true)
     {
         var f = t.Format ?? throw new NotSupportedException($"{Bcn.Name(t.Dxgi)} is not decoded");
-        if (t.TileMode != 5) throw new NotSupportedException($"tile mode {t.TileMode} is not decoded");
+        if (!Tiled(t)) throw new NotSupportedException($"tile mode {t.TileMode}{(t.Volume ? " (volume)" : "")} is not decoded");
         if (t.DataOffset < 0) throw new InvalidDataException("the texture has no pixels in this file");
         (w, h) = MipSize(t, level);
         int tw = f.Block ? 4 : 1, bpe = f.BytesPerElement;
         int ew = (w + tw - 1) / tw, eh = (h + tw - 1) / tw;
-        var (mips, sliceSize, bw, bh, bd) = Layout(bpe, (t.Width + tw - 1) / tw, (t.Height + tw - 1) / tw, t.Levels, t.Volume);
+        var (mips, sliceSize, bw, bh, bd) = Layout(bpe, (t.Width + tw - 1) / tw, (t.Height + tw - 1) / tw, t.Levels, t.Volume, t.TileMode);
+        int blockBytes = BlockBytes(t.TileMode);
         var m = mips[level];
         int z = t.Volume ? layer : 0;
         long baseOff = t.DataOffset + (t.Volume ? (long)(z / bd) * sliceSize : (long)layer * sliceSize) + m.Offset;
@@ -171,8 +199,8 @@ public static class TextureDict
             {
                 int X = m.Tail ? x + m.TailX : x, Y = m.Tail ? y + m.TailY : y;
                 long block = m.Tail ? 0 : (long)(Y / bh) * blocksPerRow + X / bw;
-                uint inBlock = t.Volume ? Offset4KVolume(X % bw, Y % bh, zz, bpe) : Offset4K(X % bw, Y % bh, bpe);
-                long src = baseOff + block * 4096 + inBlock;
+                uint inBlock = t.Volume ? Offset4KVolume(X % bw, Y % bh, zz, bpe) : t.TileMode == Tile64K ? Offset64K(X % bw, Y % bh, bpe) : Offset4K(X % bw, Y % bh, bpe);
+                long src = baseOff + block * blockBytes + inBlock;
                 if (src + bpe <= d.Length) Buffer.BlockCopy(d, (int)src, lin, (y * ew + x) * bpe, bpe);
             }
         return Bcn.Decode(f, lin, w, h, srgbHdr);

@@ -72,22 +72,22 @@ public sealed class DiskFolderNode : Node
     public override bool IsContainer => true;
     public override string TypeText => "Folder";
     public override string Kind => "folder";
-    public override DateTime? Modified => Directory.GetLastWriteTime(_path);
+    public override DateTime? Modified => GameFs.LastWrite(_path);
     public override Task EnsureLoadedAsync()
     {
         if (_loaded) return Task.CompletedTask;
         _loaded = true;
         TreeChildren.Clear();
         // Everything in the folder: sub-folders, .rpf archives, and the loose files (eboot.bin, sce_module, ...) as plain local files.
-        foreach (var d in Directory.EnumerateDirectories(_path).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+        foreach (var d in GameFs.Directories(_path).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
             AddChild(new DiskFolderNode(_ctx, d, this));
-        var files = Directory.EnumerateFiles(_path).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+        var files = GameFs.Files(_path).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
         var rpfs = files.Where(f => f.EndsWith(".rpf", StringComparison.OrdinalIgnoreCase))
             .GroupBy(f => MergeConcat ? Walk.Logical(System.IO.Path.GetFileName(f)) : System.IO.Path.GetFileName(f), StringComparer.OrdinalIgnoreCase);
         foreach (var g in rpfs)
             AddChild(new ArchiveNode(_ctx, this, g.Key, null, null, null, parts: g.OrderBy(f => f.Length).ToArray()));
         foreach (var f in files.Where(f => !f.EndsWith(".rpf", StringComparison.OrdinalIgnoreCase)))
-            AddChild(new LocalFileNode(this, f));
+            AddChild(f.EndsWith(".ttpf", StringComparison.OrdinalIgnoreCase) ? PackBrowser.Node(this, f, _ctx) : new LocalFileNode(this, f));
         return Task.CompletedTask;
     }
 }
@@ -97,6 +97,7 @@ public sealed class DiskFolderNode : Node
 public sealed class ArchiveNode : Node
 {
     readonly ExplorerContext _ctx;
+    public ExplorerContext Context => _ctx;
     public string? FilePath => FilePaths.Count > 0 ? FilePaths[0] : null;
     public IReadOnlyList<string> FilePaths { get; }
     public IReadOnlyList<Archive> Archives { get; private set; } = Array.Empty<Archive>();
@@ -115,7 +116,7 @@ public sealed class ArchiveNode : Node
     }
     public override bool IsContainer => true;
     public override string TypeText => _problem != null ? "RPF9 archive (cannot be read)" : FilePaths.Count > 1 ? $"RPF9 archive ({FilePaths.Count} files)" : "RPF9 archive";
-    public override long? Size => FilePath != null ? FilePaths.Sum(p => new FileInfo(p).Length) : Entry?.Size;
+    public override long? Size => FilePath != null ? FilePaths.Sum(p => GameFs.Length(p)) : Entry?.Size;
     public override long? OnDiskSize => FilePath != null ? Size : Entry?.OnDisk;
     public override string Attributes => Entry == null ? "" : EntryNode.Attr(Entry);
     public override string NameSource => FilePath == null ? _how
@@ -138,7 +139,7 @@ public sealed class ArchiveNode : Node
             await Task.Run(() =>
             {
                 if (FilePath != null)
-                    foreach (var f in FilePaths) archives.Add(new Archive(_ctx.Crypto, new FileSource(f), System.IO.Path.GetFileName(f)));
+                    foreach (var f in FilePaths) archives.Add(new Archive(_ctx.Crypto, GameFs.Open(f), System.IO.Path.GetFileName(f)));
                 else archives.Add(ParentArchive!.OpenNested(Entry!, Name));
                 if (archives.Any(x => x.Problem != null)) return;
                 list = new();
@@ -244,14 +245,14 @@ public sealed class EntryNode : Node
 // A loose file in the dump folder (not an archive): shown with its file system details, extracted as a copy.
 public sealed class LocalFileNode : Node
 {
-    readonly FileInfo _fi;
-    public LocalFileNode(Node parent, string path) { Parent = parent; _fi = new FileInfo(path); Name = _fi.Name; }
-    public string FullPath => _fi.FullName;
-    public override string TypeText => _fi.Extension.Length > 1 ? _fi.Extension[1..].ToUpperInvariant() + " file" : "File";
-    public override long? Size => _fi.Length;
-    public override long? OnDiskSize => _fi.Length;
-    public override DateTime? Modified => _fi.LastWriteTime;
-    public override string Attributes => _fi.IsReadOnly ? "Read-only" : "";
+    readonly long _length;
+    public LocalFileNode(Node parent, string path) { Parent = parent; FullPath = path; Name = System.IO.Path.GetFileName(path); _length = GameFs.Length(path); }
+    public string FullPath { get; }
+    public override string TypeText { get { var x = System.IO.Path.GetExtension(FullPath); return x.Length > 1 ? x[1..].ToUpperInvariant() + " file" : "File"; } }
+    public override long? Size => _length;
+    public override long? OnDiskSize => _length;
+    public override DateTime? Modified => GameFs.LastWrite(FullPath);
+    public override string Attributes => "";
     public override string NameSource => "local file in the dump folder";
 }
 

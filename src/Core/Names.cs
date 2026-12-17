@@ -145,7 +145,9 @@ public sealed class NameDictionary
             var lines = _map.Values.Where(v => !v.stripped).GroupBy(v => v.path).Select(g => g.First())
                 .OrderBy(v => v.path, StringComparer.Ordinal).Select(v => v.path + "\t" + v.source);
             var parser = _joaat.Values.OrderBy(v => v, StringComparer.Ordinal).Select(v => v + "\tparser name (eboot and XML strings, joaat)");
-            File.WriteAllLines(file, new[] { "# Vice Viewer VI name list: path<TAB>where the path string was found" }.Concat(lines).Concat(parser));
+            File.WriteAllLines(file, new[] { "# Vice Viewer VI name list: path<TAB>where the path string was found",
+                "# Most names: GTA6-StringsDatabase by OpenVI-CE  https://github.com/OpenVI-CE-Team/GTA6-StringsDatabase",
+                "# (c) 2026 OpenVI-CE. All rights reserved. Credit OpenVI-CE when using this data. Do not remove this notice." }.Concat(lines).Concat(parser));
         }
     }
 }

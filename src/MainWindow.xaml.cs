@@ -69,7 +69,7 @@ public partial class MainWindow : Window
     {
         StatusText.Text = "Reading the key table and white-box tables from eboot.bin...";
         _index?.Cancel();
-        if (!Directory.Exists(dump)) { EmptyText.Text = $"The dump folder {dump} does not exist. File > Open dump folder."; StatusText.Text = ""; return; }
+        if (!GameFs.DirectoryExists(dump)) { EmptyText.Text = $"The dump {dump} does not exist. File > Open dump folder."; StatusText.Text = ""; return; }
         string eboot = _settings.EbootPath(dump);
         try
         {
@@ -348,7 +348,7 @@ public partial class MainWindow : Window
             case VirtualItemNode vi: { var b = vi.Read(); return b.Length > max ? b[..(int)max] : b; }
             case LocalFileNode lf:
             {
-                using var f = File.OpenRead(lf.FullPath);
+                using var f = GameFs.OpenRead(lf.FullPath);
                 var b = new byte[(int)Math.Min(max, f.Length)];
                 f.ReadExactly(b);
                 return b;
@@ -380,13 +380,13 @@ public partial class MainWindow : Window
             try { head = ReadNode(node, 4096)!; }
             catch (Exception ex) { return ("Cannot read: " + ex.Message, (string?)null); }
             string hex = Hex.Dump(head, 0) + (size > 4096 ? $"\n(first 4 KiB of {size:N0} bytes)" : "");
-            return (hex, Viewers.Kind(node.Name, head));
+            return (hex, KindOf(node, head));
         }, cts.Token).ContinueWith(t =>
         {
             if (cts.IsCancellationRequested || t.IsCanceled) return;
             var (hex, kind) = t.Result;
             if (HexMenu.IsChecked) HexBox.Text = hex;
-            if (kind != null && (size <= Viewers.MaxBytes || node is VirtualItemNode { ViewKind: not null }))
+            if (kind != null && (size <= Viewers.MaxBytes || kind == "model" || node is VirtualItemNode { ViewKind: not null }))
             {
                 OpenViewerBtn.Visibility = Visibility.Visible;
                 PreviewTitle.Text = "PREVIEW";
@@ -397,6 +397,9 @@ public partial class MainWindow : Window
         }, ui);
     }
 
+    // drawables and fragments open in the model view; other files by their bytes
+    static string? KindOf(Node n, byte[] head) => n is EntryNode { Entry.ResType: 2 or 3 } ? "model" : Viewers.Kind(n.Name, head);
+
     // Reads and parses on a worker thread, then builds the view on the UI thread; a failure shows its message.
     static async Task LoadViewAsync(Node node, string kind, ExplorerContext ctx, CancellationToken ct, Action<FrameworkElement> show)
     {
@@ -406,6 +409,13 @@ public partial class MainWindow : Window
             build = await Task.Run(() =>
             {
                 if (node is VirtualItemNode { Tag: TextureRef tr }) return () => new TextureView(tr, ctx.DumpFolder);
+                if (node is VirtualItemNode { Tag: SoundRef sr }) return () => new AudioView(sr, node.Name);
+                if (node is VirtualItemNode { Tag: Drawable dd }) return () => new ModelView(dd, node.Name, ctx);
+                if (kind == "model" && node is EntryNode { Entry: var me })
+                {
+                    var dr = ModelReader.Read(me.Archive.ReadDecoded(me), me.VirtSize, me.ResType, ctx.Names.Joaat)[0];
+                    return () => new ModelView(dr, node.Name, ctx);
+                }
                 var data = ReadNode(node, Viewers.MaxBytes)!;
                 return Viewers.Prepare(kind, node.Name, data, ctx, data.Length < NodeSize(node));
             }, ct);
@@ -427,7 +437,7 @@ public partial class MainWindow : Window
         {
             byte[] head;
             try { head = ReadNode(n, 4096)!; } catch { return; }
-            kind = Viewers.Kind(n.Name, head);
+            kind = KindOf(n, head);
         }
         if (kind == null) { ShowProperties(n); return; }
         if (_viewer == null)
@@ -487,7 +497,7 @@ public partial class MainWindow : Window
         Entry? e = n is EntryNode en ? en.Entry : n is ArchiveNode an ? an.Entry : n is SearchResultNode sr ? null : null;
         if (n is LocalFileNode lf) { Add("File", lf.FullPath); Add("Size", $"{lf.Size:N0} bytes"); Add("Modified", $"{lf.Modified:yyyy-MM-dd HH:mm:ss}"); }
         if (n is ArchiveNode { FilePath: not null } fa)
-            foreach (var fp in fa.FilePaths) Add(fa.FilePaths.Count > 1 ? "File " + Path.GetFileName(fp) : "File", $"{fp} ({new FileInfo(fp).Length:N0} bytes)");
+            foreach (var fp in fa.FilePaths) Add(fa.FilePaths.Count > 1 ? "File " + Path.GetFileName(fp) : "File", $"{fp} ({GameFs.Length(fp):N0} bytes)");
         if (e != null)
         {
             Add("Size", $"{e.Size:N0} bytes");
@@ -689,10 +699,10 @@ public partial class MainWindow : Window
     // Checks the folder, then opens it in the explorer; otherwise says on the start screen what is missing.
     async Task<bool> TryOpenAsync(string folder)
     {
-        StartBusy.Visibility = Visibility.Visible; StartErrorBox.Visibility = Visibility.Collapsed; ChooseBtn.IsEnabled = false;
+        StartBusy.Visibility = Visibility.Visible; StartErrorBox.Visibility = Visibility.Collapsed; ChooseBtn.IsEnabled = ChooseZarBtn.IsEnabled = false;
         string? problem;
         try { problem = await Task.Run(() => Settings.CheckFolder(folder, _settings.Eboot)); }
-        finally { ChooseBtn.IsEnabled = true; StartBusy.Visibility = Visibility.Collapsed; }
+        finally { ChooseBtn.IsEnabled = ChooseZarBtn.IsEnabled = true; StartBusy.Visibility = Visibility.Collapsed; }
         if (problem != null) { ShowStart($"{folder}\n{problem}"); return false; }
         _settings.Remember(folder);
         StartScreen.Visibility = Visibility.Collapsed;
@@ -705,6 +715,13 @@ public partial class MainWindow : Window
         var dlg = new Microsoft.Win32.OpenFolderDialog { Title = "The PS5 game folder (with eboot.bin and the .rpf archives)", InitialDirectory = _settings.DumpFolder ?? "" };
         if (dlg.ShowDialog(this) != true) return;
         await TryOpenAsync(dlg.FolderName);
+    }
+
+    async void ChooseZar_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog { Title = "The PS5 game packed as one ZArchive file", Filter = "ZArchive (*.zar)|*.zar" };
+        if (dlg.ShowDialog(this) != true) return;
+        await TryOpenAsync(dlg.FileName);
     }
 
     async void Recent_Click(object sender, RoutedEventArgs e)
@@ -766,10 +783,7 @@ public partial class MainWindow : Window
         "An address is the dump folder's name, then the folders, archives and names below it, joined by '/'.",
         "Keys and addresses");
 
-    void About_Click(object sender, RoutedEventArgs e) => MessageBox.Show(this,
-        "Vice Viewer VI: browses the RPF9 archives of the PS5 dump.\n\nThe archive keys and cipher tables are read from the dump's eboot.bin " +
-        "when it starts; the app holds none. It never writes to the dump.\n\nNames are shown only when a known string hashes to the " +
-        "entry's 64-bit name hash; the Name source column says where the string came from.", "About Vice Viewer VI");
+    void About_Click(object sender, RoutedEventArgs e) => new AboutWindow(this).ShowDialog();
 }
 
 sealed class NodeSorter : IComparer

@@ -4,7 +4,7 @@ namespace ViceViewerVI.Core;
 public static class Walk
 {
     public static IEnumerable<string> RootArchives(string dump) =>
-        Directory.EnumerateFiles(dump, "*.rpf", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.OrdinalIgnoreCase);
+        GameFs.Files(dump, "*.rpf", recursive: true).OrderBy(p => p, StringComparer.OrdinalIgnoreCase);
 
     public static string Rel(string dump, string path) => Path.GetRelativePath(dump, path).Replace('\\', '/');
 
@@ -30,7 +30,7 @@ public static class Walk
     public static IEnumerable<Archive> All(CryptoContext crypto, string path, string rel, Action<string>? onError = null)
     {
         var stack = new Stack<Archive>();
-        stack.Push(new Archive(crypto, new FileSource(path), rel));
+        stack.Push(new Archive(crypto, GameFs.Open(path), rel));
         while (stack.Count > 0)
         {
             var a = stack.Pop();

@@ -7,8 +7,8 @@ using ViceViewerVI.Core;
 
 namespace ViceViewerVI;
 
-// A texture of a dictionary: the dictionary's decoded bytes and the texture's header.
-public sealed record TextureRef(byte[] Data, TextureInfo Texture);
+// A texture: where its bytes come from (a dictionary's decoded data, or its part of a pack) and its header.
+public sealed record TextureRef(Func<byte[]> Read, TextureInfo Texture);
 
 // A #td opens like a folder: one PNG item per texture (mip 0, layer 0), which the extract window saves as PNG.
 public sealed class TdBrowser : IFileBrowser
@@ -21,7 +21,7 @@ public sealed class TdBrowser : IFileBrowser
         return texs.Select((t, i) =>
         {
             string name = (dup.Contains(t.Name) ? $"{t.Name} #{i}" : t.Name) + ".png";
-            var r = new TextureRef(data, t);
+            var r = new TextureRef(() => data, t);
             return (Node)new VirtualItemNode(file, name, $"Texture, {Bcn.Name(t.Dxgi)}", TextureDict.StorageSize(t),
                 () => Png(r, 0, 0), Info(t), "named in " + file.Name) { ViewKind = "texture", Tag = r };
         }).ToList();
@@ -29,7 +29,7 @@ public sealed class TdBrowser : IFileBrowser
 
     public static byte[] Png(TextureRef r, int level, int layer)
     {
-        var rgba = TextureDict.Decode(r.Data, r.Texture, level, layer, out int w, out int h);
+        var rgba = TextureDict.Decode(r.Read(), r.Texture, level, layer, out int w, out int h);
         using var ms = new MemoryStream();
         TexturePng.Encode(rgba, w, h, ms);
         return ms.ToArray();
@@ -48,6 +48,37 @@ public sealed class TdBrowser : IFileBrowser
         new("Name hash", $"0x{t.Hash:x8}"),
         new("Pixels", t.DataOffset < 0 ? "not in this file" : $"{TextureDict.StorageSize(t):N0} bytes at 0x{t.DataOffset:x} in the dictionary"),
     };
+}
+
+// A texture pack (.ttpf) in the dump folder opens like a folder: one PNG item per texture, named when the name list
+// knows the texture's name hash. A texture's bytes are read from the pack when it is shown or extracted.
+public static class PackBrowser
+{
+    public static VirtualFolderNode Node(Node parent, string path, ExplorerContext ctx) =>
+        new(parent, Path.GetFileName(path), "Texture pack (ttpf)", n => Load(n, path, ctx.Names), "a file in the dump folder");
+
+    static List<Node> Load(Node parent, string path, NameDictionary names) => TexturePack.Read(path).Select(t =>
+    {
+        bool named = names.TryGet(t.Hash, out string name, out string source, out _);
+        if (named) t.Info.Name = name;
+        var r = new TextureRef(() => TexturePack.ReadPixels(path, t), t.Info);
+        return (Node)new VirtualItemNode(parent, t.Info.Name + ".png", $"Texture, {Bcn.Name(t.Info.Dxgi)}", TextureDict.StorageSize(t.Info),
+            () => TdBrowser.Png(r, 0, 0), Info(t, named ? source : null), named ? source : "not named: the name list has no name for its hash") { ViewKind = "texture", Tag = r };
+    }).OrderBy(n => n.Name, StringComparer.OrdinalIgnoreCase).ToList();
+
+    static List<KeyValuePair<string, string>> Info(PackTexture p, string? source)
+    {
+        var t = p.Info;
+        return new()
+        {
+            new("Texture", $"{t.Width} x {t.Height}, {t.DimensionText}"),
+            new("Format", Bcn.Name(t.Dxgi) + (t.Format == null ? " (not decoded)" : "")),
+            new("Levels", $"{p.Levels} in the pack ({t.Width} down to {Math.Max(1, t.Width >> (p.Levels - 1))} px wide); level 0 is shown"),
+            new("Tiling", t.TileMode == TextureDict.Tile64K ? "the 64 KB standard swizzle" : "the 4 KB standard swizzle"),
+            new("Name hash", $"0x{p.Hash:x16}" + (source == null ? " (no name known)" : $", named from {source}")),
+            new("Pixels", $"level 0: {TextureDict.StorageSize(t):N0} bytes at 0x{p.Offset + p.Level0:x} in the pack (texture #{p.Index} starts at 0x{p.Offset:x})"),
+        };
+    }
 }
 
 // Shows one texture: level, layer or slice, alpha on or off; scroll zooms at the mouse, drag or the arrow keys move,
@@ -145,7 +176,7 @@ public sealed class TextureView : DockPanel
         _status.Text = "Decoding...";
         try
         {
-            var (rgba, w, h) = await Task.Run(() => { var b = TextureDict.Decode(_r.Data, _r.Texture, level, layer, out int w, out int h); return (b, w, h); });
+            var (rgba, w, h) = await Task.Run(() => { var b = TextureDict.Decode(_r.Read(), _r.Texture, level, layer, out int w, out int h); return (b, w, h); });
             if (gen != _gen) return;
             _rgba = rgba; _w = w; _h = h;
             Show();
