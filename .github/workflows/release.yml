@@ -1,0 +1,34 @@
+name: release
+
+# A pushed v* tag builds the exe and puts it in that tag's draft release. Run by hand, it only checks the build.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+      - name: Build
+        run: |
+          dotnet publish src/ViceViewerVI.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=embedded -p:ContinuousIntegrationBuild=true -o out
+          sha256sum out/ViceViewerVI.exe
+      - name: Upload to the draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag --title "Vice Viewer VI ${TAG#v}" --generate-notes
+          gh release upload "$TAG" out/ViceViewerVI.exe THIRD-PARTY-NOTICES.txt --clobber
