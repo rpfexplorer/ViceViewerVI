@@ -14,7 +14,7 @@
     <!-- framework-dependent: runs on the installed .NET 8 desktop runtime, no runtime packs downloaded -->
     <SelfContained>false</SelfContained>
     <Optimize>true</Optimize>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <!-- find in files parses records on every core: workstation GC made the workers wait on each other (data.rpf 16-30 s, 5-8 s with it) -->
     <ServerGarbageCollection>true</ServerGarbageCollection>

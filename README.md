@@ -1,4 +1,4 @@
-# Vice Viewer VI 0.2
+# Vice Viewer VI 0.3
 
 Vice Viewer VI opens and explores PS5 RPF9 archives. It reads the archives straight from
 the game folder, or from the game packed as one `.zar` file, in place, and never writes to them.
@@ -76,8 +76,20 @@ Your settings are saved in `settings.json` next to the exe. Use **File > Open ga
   Pick a level of detail. The view lists the geometries, vertices, triangles and size. Save OBJ writes the shown level
   of detail with its UVs.
   With Textures ticked, each part shows its colour map, taken from the texture packs (`data/ttdb`) by the texture names
-  its shader lists. Decals, leaves and grass are drawn see-through where their map's alpha says so (the shader's effect
-  name, read from `shaders.rpf`, says which parts these are). The status line says how many of the used maps were found.
+  its shader lists. Decals, leaves, grass and glass are drawn see-through where their map's alpha says so (the shader's
+  effect name, read from `shaders.rpf`, says which parts these are). The status line says how many of the used maps were
+  found.
+- **Vehicles** take their paint colour from the vehicle's first colour recipe, and get that recipe's rims and tyres,
+  sized and placed on the wheel bones as the vehicle's data says. Paint, glass and rims catch the light. Wiper masks and
+  water stencils, which the game never shows, are hidden.
+
+  ![A pickup with its recipe paint and wheels](docs/vehicle.png)
+
+- **Characters**: a character's kit (`character_kits_streamed.rpf`) opens in the outfit view. Pick an outfit, and its
+  parts (head, body, clothes, shoes, jewellery) are put together, the skin in the tone the outfit chooses. Feet are bent
+  to fit heeled shoes. The line under the list names the parts that are not drawn.
+
+  ![Two story characters in their outfits](docs/characters.png)
 
 ### Extracting
 
@@ -116,6 +128,7 @@ ViceViewerVI.exe --selftest                   check that the archives, names and
 ViceViewerVI.exe --find <text> [--scope <address>] [--case] [--word] [--regex]
 ViceViewerVI.exe --extract --address <address> --out <folder> [--raw]
 ViceViewerVI.exe --export-records --archive data.rpf --out <folder> [--json]
+ViceViewerVI.exe --render <address of a model or kit> --out <file.png> [--outfit <hex id>] [--size 1600x1200]
 ```
 
 The command line uses the last folder opened in the app. Add `--dump <folder or .zar>` to use another one; it is
@@ -128,10 +141,13 @@ needed when no folder was opened yet.
   vertex, and vehicle tint colours: no normal or specular maps and no lighting from them. The base colour of most
   props and buildings is tinted by a palette the game fills at run time; the view shows the untinted map (a cargo
   container shows white). The four-layer terrain shaders show their colour overview. Vehicle parts take their colour from the
-  shader's tint palette, one row per vertex, at a fixed point of the row's ramp; parts on the paint rows (the vehicle's
-  colours, set by the game at run time) show neutral grey. A map that is not in the texture packs leaves its part grey.
-  No skeletons; a fragment shows its main drawable only. Save OBJ
-  writes no materials.
+  shader's tint palette, one row per vertex, at a fixed point of the row's ramp; every paint row (body, bumpers, roof)
+  takes the recipe's one colour, so two-tone vehicles show in one colour. Highlights come from the view's lights; there
+  are no reflections. A map that is not in the texture packs leaves its part grey. A fragment shows its main drawable
+  and its recipe wheels only. Save OBJ writes no materials and leaves the wheels out.
+- Characters stand in their rest pose. Hair, beards, brows, lashes and body hair are strands in a format the app does not
+  read yet, so they are not drawn. Accessories the game puts on a bone at run time (a watch) are left out. Character
+  kits open in the app and with `--render`; Save OBJ there writes the joined outfit.
 - Terrain and video have no viewer yet; they can be extracted.
 - Sounds in MP3 or other non-Opus formats (about 2,000 of 1.6 million) are listed but not decoded.
 - About 26,500 nested entries have no name yet.

@@ -214,22 +214,24 @@ public static class SelfTest
                 var hi = dr.Lods[0];
                 int verts = hi.Sum(g => g.VertexCount), tris = hi.Sum(g => g.Triangles.Length / 3);
                 bool inside = hi.All(g => g.Positions.Select((v, i) => v >= dr.BoxMin[i % 3] - 0.01f && v <= dr.BoxMax[i % 3] + 0.01f).All(x => x));
-                // textures: 29 of the 31 shaders the high detail uses find their colour map in the texture packs (as
+                // textures: all 31 shaders the high detail uses find their colour map in the texture packs, two through the
+                // duplicates table (as
                 // the model view shows it), the marble counter's diffuse map among them
-                var packs = PackIndex.For(dump);
+                var packs = PackIndex.For(dump, crypto);
                 var used = hi.Select(g => g.Shader).Where(s => s >= 0).Distinct().ToList();
                 var maps = used.Select(s => dr.Shaders[s].ColourMap(packs)).ToList();
                 int found = maps.Count(m => m != 0);
                 bool marble = maps.Contains(0x44bee1d5ff16fac0);
+                int normals = hi.Count(g => g.Normals != null);
                 ok = dr.Problems.Count == 0 && hi.Count == 31 && verts == 40723 && tris == 35178 && inside && dr.Name == "int_ter1b_coffee_kiosk_01.#dr"
-                     && used.Count == 31 && found == 29 && marble;
-                msg = $"model: {dr.Name} high detail has {hi.Count} geometries, {verts:N0} vertices, {tris:N0} triangles, {(inside ? "inside" : "OUTSIDE")} its box, {dr.Problems.Count} problems; colour maps for {found} of {used.Count} shaders in {packs.Count:N0} pack textures, marble map {(marble ? "found" : "MISSING")}";
+                     && used.Count == 31 && found == 31 && marble && normals == hi.Count && packs.Duplicates > 0;
+                msg = $"model: {dr.Name} high detail has {hi.Count} geometries, {verts:N0} vertices, {tris:N0} triangles, {(inside ? "inside" : "OUTSIDE")} its box, {dr.Problems.Count} problems; colour maps for {found} of {used.Count} shaders in {packs.Count:N0} pack textures, marble map {(marble ? "found" : "MISSING")}; normals on {normals} of {hi.Count} geometries; {packs.Duplicates:N0} duplicate texture names";
             }
             catch (Exception ex) { msg = "model: " + ex.Message; }
             Check(ok, msg);
         }
-        // texture rules: the ejection seat's vehicle shaders get no colour map (their colour slots hold a linear detail
-        // map, a 4x4 stand-in and a 128x256 palette) but a tint palette each, and most of its vertices pick a fixed palette
+        // texture rules: the ejection seat's vehicle shaders' colour map is blank_white (a 4x4 stand-in, through the
+        // duplicates table; their other colour slots hold a linear detail map) and a tint palette each, and most of its vertices pick a fixed palette
         // row (32 or above, not a paint slot); the kiosk's decal shaders blend and its dirt shaders do not
         if (GameFs.FileExists(Path.Combine(dump, "levels.rpf")) && GameFs.FileExists(Path.Combine(dump, "shaders.rpf")))
         {
@@ -248,11 +250,11 @@ public static class SelfTest
                     var e = ((EntryNode)n).Entry;
                     return ModelReader.Read(e.Archive.ReadDecoded(e), e.VirtSize, e.ResType)[0];
                 }
-                var packs = PackIndex.For(dump);
+                var packs = PackIndex.For(dump, crypto);
                 var effects = EffectNames.For(crypto, dump);
                 var seat = Open("levels.rpf", "levels", "americas", "props", "vehicles_static", "am_aircraft.rpf", "prop_am_ac_ejectionseat_01a.#ft");
                 var seatUsed = seat.Lods[0].Select(g => g.Shader).Distinct().ToList();
-                int seatMaps = seatUsed.Count(s => seat.Shaders[s].ColourMap(packs) != 0);
+                int seatMaps = seatUsed.Count(s => seat.Shaders[s].ColourMap(packs) == 0x1e2c9340e14a7d07);   // blank_white, reached through the duplicates table
                 int seatPal = seatUsed.Count(s => seat.Shaders[s].Palette(packs) != 0);
                 var rows = seat.Lods[0].SelectMany(g => g.Channel1Byte3() ?? Array.Empty<byte>()).ToList();
                 int fixedRows = rows.Count(r => r >= 32);
@@ -269,10 +271,46 @@ public static class SelfTest
                 var two = kiosk.Lods[0].Where(g => effects.GetValueOrDefault(kiosk.Shaders[g.Shader].Hash) == "standard_2lyr").ToList();
                 int twoOk = two.Count(g => kiosk.Shaders[g.Shader] is var sh && sh.Values.Count == 92 && sh.Layer1Map(packs, kiosk.Embedded).Texture != 0
                                            && sh.Layer1Mask(kiosk.Embedded).Texture != 0 && g.ChannelByte(12, 0) != null && sh.DirtMap(packs) != 0 && sh.DirtAmount is > 0 and <= 1);
-                ok = seatUsed.Count == 2 && seatMaps == 0 && seatPal == 2 && rows.Count == seat.Lods[0].Sum(g => g.VertexCount) && fixedRows * 2 > rows.Count && effects.Count > 0 && blend == 18 && dirt > 0 && dirtBlend == 0 && !kUsed.Contains("?") && dirtGeos.Count == 7 && dirtOk == 7 && two.Count == 1 && twoOk == 1;
-                msg = $"texture rules: ejection seat {seatMaps} colour maps and {seatPal} tint palettes for {seatUsed.Count} vehicle shaders, {fixedRows} of {rows.Count} vertices on fixed palette rows; {effects.Count} effect names, the kiosk's shaders {blend} blend, {dirt} standard_dirt opaque; the floatplane {dirtOk} of {dirtGeos.Count} dirt layers complete; the kiosk's 2-layer parts {twoOk} of {two.Count} complete";
+                ok = seatUsed.Count == 2 && seatMaps == 2 && seatPal == 2 && rows.Count == seat.Lods[0].Sum(g => g.VertexCount) && fixedRows * 2 > rows.Count && effects.Count > 0 && blend == 18 && dirt > 0 && dirtBlend == 0 && !kUsed.Contains("?") && dirtGeos.Count == 7 && dirtOk == 7 && two.Count == 1 && twoOk == 1;
+                msg = $"texture rules: ejection seat {seatMaps} blank_white colour maps and {seatPal} tint palettes for {seatUsed.Count} vehicle shaders, {fixedRows} of {rows.Count} vertices on fixed palette rows; {effects.Count} effect names, the kiosk's shaders {blend} blend, {dirt} standard_dirt opaque; the floatplane {dirtOk} of {dirtGeos.Count} dirt layers complete; the kiosk's 2-layer parts {twoOk} of {two.Count} complete";
             }
             catch (Exception ex) { msg = "texture rules: " + ex.Message; }
+            Check(ok, msg);
+        }
+        // vehicles and peds: the picador's first recipe (paint 19 14 10 linear, rim 0.7 of the tyre, 0.261 m front and rear), its
+        // skeleton (296 bones) and four wheel bounds (0.3 m, 0.0975 m half width), a rim and a tyre on each wheel; a jacket's
+        // stand-in colour map; a story character's outfit 4c8591ee: ten parts, the head in its kit state's skin, the watch left out
+        if (GameFs.FileExists(Path.Combine(dump, "levels.rpf")) && GameFs.FileExists(Path.Combine(dump, "packs_concat.rpf")))
+        {
+            string msg; bool ok = false;
+            try
+            {
+                var ctx = new ExplorerContext(crypto, names, dump);
+                var pick = VehicleInfo.Nested(dump, crypto, new[] { "levels.rpf", "levels_concat.rpf" }, "levels/americas/vehicles/vehicles_cars_pickup.rpf")
+                           ?? throw new InvalidOperationException("no vehicles_cars_pickup.rpf");
+                var e = VehicleInfo.Find(pick, "picador_hi.#ft") ?? throw new InvalidOperationException("no picador_hi.#ft");
+                var car = ModelReader.Read(pick.ReadDecoded(e), e.VirtSize, e.ResType)[0];
+                var r = VehicleInfo.First(car.Name, dump, crypto);
+                var wheels = Wheels.For(car, r, ctx);
+                int bounds = car.WheelBounds.Values.Count(b => Math.Abs(b.Radius - 0.3f) < 1e-4 && Math.Abs(b.HalfWidth - 0.0975f) < 1e-4);
+                var lf = car.Bones.FirstOrDefault(b => b.Name == "wheel_lf");
+                bool carOk = r is { Paint: (88, 79, 71), RimFront: 0.261f, RimRear: 0.261f } && r.Sizes.Any(z => Math.Abs(z.RimPart - 0.7f) < 1e-4) && r.Rim != 0 && r.Tyre != 0 && r.RimAt.Count(x => car.WheelBounds.ContainsKey(x.Bone)) == 4 && r.TyreAt.Count(x => car.WheelBounds.ContainsKey(x.Bone)) == 4
+                     && car.Bones.Count == 296 && lf.At != null && lf.At[0] < -0.5f && bounds == 4 && car.WheelBounds.Count == 4 && wheels.Any(w => w.Tyre) && wheels.Any(w => !w.Tyre);
+                // a ped part's clothes shader: its set's _ab stands in for the colour map it lacks
+                var peds = VehicleInfo.Nested(dump, crypto, new[] { "packs_concat.rpf" }, "packs/base/models/metapeds_j.rpf") ?? throw new InvalidOperationException("no metapeds_j.rpf");
+                var je = VehicleInfo.Find(peds, "jacketbaseball_mr1_000_regular_c_hl_long_full+hi.#dd") ?? throw new InvalidOperationException("no jacket");
+                var jacket = ModelReader.Read(peds.ReadDecoded(je), je.VirtSize, je.ResType)[0];
+                ulong jab = jacket.Shaders[0].SetColourMap(jacket.Name, PackIndex.For(dump, crypto));
+                var kits = VehicleInfo.Nested(dump, crypto, new[] { "packs_concat.rpf", "packs.rpf" }, "packs/base/data/character_kits_streamed.rpf") ?? throw new InvalidOperationException("no character_kits_streamed.rpf");
+                var ke = VehicleInfo.Find(kits, "player_story000_01") ?? throw new InvalidOperationException("no kit");
+                var outfitMissing = new List<string>();
+                var outfit = Outfits.Parts(new PsoResource(kits.ReadDecoded(ke)), 0x4c8591ee, ctx, outfitMissing);
+                ulong head = outfit.FirstOrDefault(d => d.Shaders.FirstOrDefault()?.Part == "head_mr1_base_000_m_full")?.Shaders[0].PartColour ?? 0;
+                bool watchOut = outfitMissing.Any(m => m.StartsWith("s01_watchsports") && m.EndsWith("(placed on a bone)"));
+                ok = carOk && jab == 0xc48e5137d7ff4dd7 && outfit.Count == 10 && head == 0xc85ee3b916769181 && watchOut;
+                msg = $"vehicle and ped: picador paint {r?.Paint}, rim {r?.Rim:x16} at {r?.RimAt.Count} bones, tyre {r?.Tyre:x16} at {r?.TyreAt.Count}, {r?.Sizes.Count} size features (rim part {r?.Sizes.FirstOrDefault(z => z.RimPart > 0)?.RimPart}), {car.Bones.Count} bones, wheel_lf at {(lf.At is { } at ? string.Join(" ", at.Select(x => x.ToString("F2"))) : "-")}, {bounds} of {car.WheelBounds.Count} wheel bounds 0.3 m, {wheels.Count} wheel geometries; the baseball jacket's set colour map {jab:x16}; outfit 4c8591ee {outfit.Count} parts, head colour map {head:x16}, watch left out {watchOut}";
+            }
+            catch (Exception ex) { msg = "vehicle: " + ex.Message; }
             Check(ok, msg);
         }
         // find in files: searching common.rpf/data finds a key of tune/collisionscannertuning.meta once, on the line

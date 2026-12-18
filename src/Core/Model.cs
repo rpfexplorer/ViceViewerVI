@@ -29,9 +29,11 @@ public sealed class ModelGeometry
 {
     public float[] Positions = Array.Empty<float>();   // xyz
     public float[]? Uvs;                                 // uv, or null
+    public float[]? Normals;                             // xyz unit vectors, or null (slot 2 absent or another format)
     public float[]? Uvs1;                                // the second uv set (slot 4), or null
     public int[] Triangles = Array.Empty<int>();         // three vertex indices a triangle
     public int VertexCount => Positions.Length / 3;
+    public ModelGeometry Clone() => (ModelGeometry)MemberwiseClone();   // shares the arrays
     public int PositionFormat;
     public uint Axis;                                    // the packed positions' axis order (2: x y z)
     public int Shader = -1;                              // index into Drawable.Shaders
@@ -42,6 +44,16 @@ public sealed class ModelGeometry
     // Byte 3 of vertex channel 1 (four bytes a vertex), or null when the geometry has none: the tint palette row on
     // vehicle shaders, the dirt weight on "_dirt" shaders.
     public byte[]? Channel1Byte3() => ChannelByte(1, 3);
+
+    // Skinning: up to four bone numbers a vertex (channel 8, format 37: a byte each, into the drawable's bones) and
+    // their weights (channel 6, format 38: bytes summing to 255); null when the geometry has neither
+    public (byte[] Bones, byte[] Weights)? Skin()
+    {
+        if (Channels.Length <= 8 || (Channels[8] & 127) != 37 || (Channels[6] & 127) != 38) return null;
+        int bo = (int)(Channels[8] >> 7), wo = (int)(Channels[6] >> 7), n = 4 * VertexCount;
+        if (bo + n > VertexData.Length || wo + n > VertexData.Length) return null;
+        return (VertexData[bo..(bo + n)], VertexData[wo..(wo + n)]);
+    }
 
     // Byte b of a four-byte vertex channel (format 38), or null when the geometry has none
     public byte[]? ChannelByte(int channel, int b)
@@ -64,6 +76,9 @@ public sealed class Drawable
     public List<ModelShader> Shaders = new();
     public Dictionary<long, TextureInfo> Embedded = new();   // the model's own texture dictionary, by texture object
     public byte[] Data = Array.Empty<byte>();                // the decoded resource the embedded textures live in
+    // the skeleton; At: the bone's place in the model; InvBind: model to bone space, 16 floats, the translation in 12-14
+    public List<(string Name, uint Hash, int Parent, float[] At, float[] InvBind)> Bones = new();
+    public Dictionary<uint, (float Radius, float HalfWidth)> WheelBounds = new();   // fragments: a wheel bone's (joaat) bound
     public static readonly string[] LodNames = { "high", "medium", "low", "very low" };
     public int FirstLod => Array.FindIndex(Lods, l => l.Count > 0);
 }
@@ -78,6 +93,8 @@ public sealed class ModelShader
     // never a colour map: "dirtdiffusetex" (the vehicles' dirt), the vehicle tint palette, "diffusetex2" (the dirt layer)
     static readonly uint[] NotColour = { 0x7485dafb, 0x19df25d7, 0x2c8d7182, 0x0df47048 };
     public uint Hash;                                        // joaat of the effect's name ("standard_2lyr")
+    public string Part = "";                                 // joined characters: the part (entry name) the shader came from
+    public ulong PartColour;                                 // joined characters: the colour map of the kit state worn, 0 if none
     public List<(uint Param, ulong Texture)> Textures = new();   // in slot order: parameter name (joaat), texture name hash
     public List<(uint Param, long Object)> Slots = new();          // every texture parameter's texture object, in slot order
     public Dictionary<uint, (int Offset, int Bytes)> Values = new();   // value parameters: name (joaat) -> place in Constants
@@ -172,6 +189,21 @@ public sealed class ModelShader
         return (0, null, 0, false);
     }
 
+    // Ped parts: a clothes shader names no colour map, but names its set's textures "<set>_c0_000_<kind>" (nm, muv_id,
+    // muv_nm), the set being the part's name without +hi/+lo, its extension and its last word (two when the last is a
+    // number: _cull_00). The set's "_ab" base colour stands in, 0 if none: the game composes the clothes' colours at run
+    // time from the material maps and tint palettes, and does not draw this texture.
+    public ulong SetColourMap(string part, PackIndex packs)
+    {
+        var w = part.Split('.')[0].Replace("+hi", "").Replace("+lo", "").Split('_');
+        int cut = w.Length > 2 && w[^1].All(char.IsAsciiDigit) ? 2 : 1;
+        if (w.Length <= cut) return 0;
+        string set = string.Join('_', w[..^cut]) + "_c0_000_";
+        var named = new[] { "nm", "muv_id", "muv_nm" }.Select(k => Hashes.Name(set + k)).ToHashSet();
+        ulong ab = Hashes.Name(set + "ab");
+        return Textures.Any(t => named.Contains(t.Texture)) && packs.IsSrgb(ab) ? ab : 0;
+    }
+
     // an embedded texture that can be a colour map: a colour format, not one- or two-channel (BC4, BC5, A8) data
     static bool IsColour(TextureInfo e) => e.Format != null && e.Dxgi is not (65 or 80 or 81 or 83 or 84) && e.Width >= 4 && e.Height >= 4;
 
@@ -209,7 +241,13 @@ public static class ModelReader
         switch (resType)
         {
             case 2: list.Add(ReadDrawable(r, 0)); break;
-            case 3: list.Add(ReadDrawable(r, r.V(r.Q(0x18)) ?? throw new InvalidDataException("ft: no drawable at +0x18"))); break;
+            case 3:
+            {
+                var dr = ReadDrawable(r, r.V(r.Q(0x18)) ?? throw new InvalidDataException("ft: no drawable at +0x18"));
+                try { ReadWheelBounds(r, dr); } catch (Exception ex) { dr.Problems.Add("wheel bounds: " + ex.Message); }
+                list.Add(dr);
+                break;
+            }
             case 4:
             {
                 int n = r.U16(0x38);
@@ -265,6 +303,7 @@ public static class ModelReader
             catch (Exception ex) { dr.Problems.Add("embedded textures: " + ex.Message); }
         }
         if (r.V(r.Q(at + 0xa8)) is long np && r.CString(np) is string name && name.Length > 1) dr.Name = name;
+        try { ReadBones(r, dr, at); } catch (Exception ex) { dr.Bones.Clear(); dr.Problems.Add("skeleton: " + ex.Message); }
         for (int lod = 0; lod < 4; lod++)
         {
             if (r.V(r.Q(at + 0x50 + 8 * lod)) is not long l || r.V(r.Q(l)) is not long models) continue;
@@ -284,6 +323,42 @@ public static class ModelReader
             }
         }
         return dr;
+    }
+
+    // Skeleton (drawable +0x18): bones at +0x28, 0x50 bytes each, u16 count at +0x6C: +0x1C the joaat of the name, +0x30
+    // the name, +0x46 s16 the parent; the inverse bind matrices at +0x30, 16 floats each, the translation in 12-14.
+    static void ReadBones(Res r, Drawable dr, long at)
+    {
+        if (r.V(r.Q(at + 0x18)) is not long sk || r.V(r.Q(sk + 0x28)) is not long bones || r.V(r.Q(sk + 0x30)) is not long inv) return;
+        for (int i = 0, n = r.U16(sk + 0x6c); i < n; i++)
+        {
+            long b = bones + 0x50 * i, m = inv + 64 * i;
+            var pos = new float[3];
+            for (int k = 0; k < 3; k++)   // the bone's origin: -R^T t of the inverse bind matrix
+                pos[k] = -(r.F(m + 16 * k) * r.F(m + 48) + r.F(m + 16 * k + 4) * r.F(m + 52) + r.F(m + 16 * k + 8) * r.F(m + 56));
+            string name = r.V(r.Q(b + 0x30)) is long np ? r.CString(np) ?? "" : "";
+            var ib = new float[16];
+            for (int k = 0; k < 16; k++) ib[k] = r.F(m + 4 * k);
+            dr.Bones.Add((name, r.U32(b + 0x1c), (short)r.U16(b + 0x46), pos, ib));
+        }
+    }
+
+    // Fragment wheels: groups at +0x20 (0x70 bytes each, u16 count +0x34; +0x08 the joaat of the group's bone, +0x1A
+    // u16 its child), children at +0x28 (0x50 bytes each, u16 count +0x36; +0x4A u16 its bound); the bounds are the
+    // pointers at +0x70 of [[+0x10] + 0x20]. A wheel's bound: +0x20 its half width, +0x28 its radius.
+    static void ReadWheelBounds(Res r, Drawable dr)
+    {
+        if (r.V(r.Q(0x20)) is not long groups || r.V(r.Q(0x28)) is not long children || r.V(r.Q(0x10)) is not long phys
+            || r.V(r.Q(phys + 0x20)) is not long comp || r.V(r.Q(comp + 0x70)) is not long bounds) return;
+        int nc = r.U16(0x36);
+        for (int i = 0, n = r.U16(0x34); i < n; i++)
+        {
+            long g = groups + 0x70 * i;
+            uint bone = r.U32(g + 8);
+            int child = r.U16(g + 0x1a);
+            if (!Wheels.Bones.ContainsKey(bone) || child >= nc || r.V(r.Q(bounds + 8 * r.U16(children + 0x50 * child + 0x4a))) is not long bd) continue;
+            dr.WheelBounds[bone] = (r.F(bd + 0x28), r.F(bd + 0x20));
+        }
     }
 
     static ModelShader ReadShader(Res r, long sh)
@@ -343,13 +418,25 @@ public static class ModelReader
         int meshlets = (int)(U(mb) & 0xffff), tris = (int)U(mb + 4), refs = (int)U(mb + 8);
         long triAt = mb + 12 + 16L * meshlets, refAt = triAt + 4L * tris;
         if (refAt + 2L * refs > mbEnd) throw new InvalidDataException($"meshlets: {meshlets} meshlets, {tris} triangles, {refs} references overrun their buffer");
+        // a meshlet's first reference and first triangle are u16s that wrap at 65,536 (large vehicle parts): they never go
+        // back, so a smaller value than the last one counted 65,536 more
+        var firstRef = new int[meshlets];
+        var firstTri = new int[meshlets + 1];
+        for (int m = 0, lv = 0, lt = 0; m < meshlets; m++)
+        {
+            long ml = mb + 12 + 16L * m;
+            int v = H(ml + 4), t = H(ml + 6);
+            while (v < lv) v += 65536;
+            while (t < lt) t += 65536;
+            firstRef[m] = lv = v; firstTri[m] = lt = t;
+        }
+        firstTri[meshlets] = tris;
         var tri = new List<int>(tris * 3);
         int maxIndex = -1;
         for (int m = 0; m < meshlets; m++)
         {
-            long ml = mb + 12 + 16L * m;
-            int first = H(ml + 4), t0 = H(ml + 6), t1 = m + 1 < meshlets ? H(ml + 16 + 6) : tris;
-            for (int t = t0; t < Math.Min(t1, tris); t++)
+            int first = firstRef[m];
+            for (int t = firstTri[m]; t < Math.Min(firstTri[m + 1], tris); t++)
             {
                 uint w = U(triAt + 4L * t);
                 int a = first + (int)(w & 127), b = first + (int)((w >> 7) & 127), c = first + (int)((w >> 14) & 127);
@@ -359,6 +446,7 @@ public static class ModelReader
                 maxIndex = Math.Max(maxIndex, Math.Max(ia, Math.Max(ib, ic)));
             }
         }
+        if (tri.Count != 3L * tris) throw new InvalidDataException($"meshlets give {tri.Count / 3} of {tris} triangles");
 
         uint pd = Desc(0);
         int fmt = (int)(pd & 127), start = (int)(pd >> 7), stride = fmt switch { 66 => 8, 99 => 12, _ => 0 };
@@ -399,11 +487,38 @@ public static class ModelReader
             }
             return uv;
         }
+        // normals, slot 2: format 33 an octahedral map in a u32 (bit 31 set: 10-bit fields at bits 0 and 10, clear: 8-bit at
+        // bits 0 and 8; z = 1 - |x| - |y|, folded over the diagonals where negative), 99 three floats. In the model's axes:
+        // the packed positions' axis order does not turn them (92 % of 128 million vertices lie within 26 degrees of their
+        // faces' normal read this way).
+        float[]? normals = null;
+        uint nd = Desc(2);
+        int nfmt = (int)(nd & 127), nstart = (int)(nd >> 7);
+        if (nstart != 0 && (nfmt == 33 || nfmt == 99) && nstart + (long)count * (nfmt == 33 ? 4 : 12) <= vbytes)
+        {
+            normals = new float[count * 3];
+            for (int i = 0; i < count; i++)
+            {
+                float x, y, z;
+                if (nfmt == 33)
+                {
+                    uint w = U(vd + nstart + 4L * i);
+                    int bits = w >> 31 == 1 ? 10 : 8;
+                    float max = (1 << bits) - 1;
+                    x = (w & (uint)max) / max * 2 - 1; y = ((w >> bits) & (uint)max) / max * 2 - 1; z = 1 - Math.Abs(x) - Math.Abs(y);
+                    if (z < 0) { x -= MathF.CopySign(-z, x); y -= MathF.CopySign(-z, y); }
+                }
+                else { long p = vd + nstart + 12L * i; x = Fv(p); y = Fv(p + 4); z = Fv(p + 8); }
+                float l = MathF.Sqrt(x * x + y * y + z * z);
+                if (l < 1e-6f) (x, y, z, l) = (0, 0, 1, 1);
+                normals[3 * i] = x / l; normals[3 * i + 1] = y / l; normals[3 * i + 2] = z / l;
+            }
+        }
         float[]? uv = ReadUv(3);
         float[]? uv1 = ReadUv(4);
         var channels = new uint[16];
         for (int i = 0; i < 16; i++) channels[i] = Desc(i);
-        return new ModelGeometry { Positions = pos, Uvs = uv, Uvs1 = uv1, Triangles = tri.ToArray(), PositionFormat = fmt, Axis = fmt == 66 ? axis : 2,
+        return new ModelGeometry { Positions = pos, Normals = normals, Uvs = uv, Uvs1 = uv1, Triangles = tri.ToArray(), PositionFormat = fmt, Axis = fmt == 66 ? axis : 2,
                                    Channels = channels, VertexData = d.AsSpan((int)vd, (int)vbytes).ToArray() };
     }
 

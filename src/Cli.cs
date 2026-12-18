@@ -135,7 +135,7 @@ public static class Cli
                     : Walk.All(crypto, Path.Combine(dump, chain), chain, _ => { });
                 var stats = new SortedDictionary<string, long>(StringComparer.Ordinal);
                 void Count(string k, long n = 1) => stats[k] = stats.GetValueOrDefault(k) + n;
-                var packs = PackIndex.For(dump);
+                var packs = PackIndex.For(dump, crypto);
                 var sw = Stopwatch.StartNew();
                 foreach (var a in archives)
                 {
@@ -320,7 +320,7 @@ public static class Cli
                 var names = new NameDictionary(); names.LoadBuiltIn();
                 string q = Arg("--find-td", "all");
                 var hs = q == "all" ? null : q.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => Convert.ToUInt64(x, 16)).ToHashSet();
-                var packs = PackIndex.For(dump);
+                var packs = PackIndex.For(dump, crypto);
                 var sw = Stopwatch.StartNew(); int dicts = 0, texs = 0;
                 foreach (var a in Walk.RootArchives(dump).SelectMany(p => Walk.All(crypto, p, Walk.Rel(dump, p), _ => { })))
                 {
@@ -344,16 +344,34 @@ public static class Cli
             case "--render":
             {
                 // --render <address of a #dr or #ft, or archive chain::entry name (levels_concat.rpf/1963::x.#ft)> --out
-                // <file.png>: the model view as it opens, textures loaded
+                // <file.png> [--size 1600x1200]: the model view as it opens, textures loaded
                 var ctx = Context(eboot, dump);
                 var ent = ModelEntry(ctx, dump, Arg("--render", ""));
-                var dr = ModelReader.Read(ent.Archive.ReadDecoded(ent), ent.VirtSize, ent.ResType, ctx.Names.Joaat)[0];
+                Drawable dr;
+                if (ent.ResType == 113)   // a character's kit: one of its outfits put together (--outfit <hex id>, else the first full one)
+                {
+                    var kit = new PsoResource(ent.Archive.ReadDecoded(ent));
+                    var outfits = Outfits.List(kit);
+                    uint id = Arg("--outfit", "") is { Length: > 0 } o ? Convert.ToUInt32(o, 16) : outfits.First().Id;
+                    var missing = new List<string>();
+                    var parts = Outfits.Parts(kit, id, ctx, missing);
+                    Console.WriteLine($"outfit {id:x8} of {outfits.Count}: {parts.Count} parts" + (missing.Count > 0 ? $", missing {string.Join(", ", missing)}" : ""));
+                    foreach (var pd in parts)
+                    {
+                        var ps = pd.Lods[Math.Max(0, pd.FirstLod)].SelectMany(g => g.Positions).ToArray();
+                        string box = ps.Length == 0 ? "-" : string.Join(" ", Enumerable.Range(0, 3).Select(k => $"{ps.Where((_, i) => i % 3 == k).Min():F2}..{ps.Where((_, i) => i % 3 == k).Max():F2}"));
+                        Console.WriteLine($"  {pd.Shaders.FirstOrDefault()?.Part} lod {pd.FirstLod} bones {pd.Bones.Count} {box} colour map {pd.Shaders.FirstOrDefault()?.PartColour:x16}");
+                    }
+                    dr = Outfits.Join(parts, $"outfit {id:x8}");
+                }
+                else dr = ModelReader.Read(ent.Archive.ReadDecoded(ent), ent.VirtSize, ent.ResType, ctx.Names.Joaat)[0];
                 Exception? err = null;
                 var th = new Thread(() =>
                 {
                     try
                     {
-                        var bmp = ModelView.Render(dr, ctx, 1200, 800);
+                        var size = Arg("--size", "1600x1200").Split('x');
+                        var bmp = ModelView.Render(dr, ctx, int.Parse(size[0]), int.Parse(size[1]));
                         var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
                         enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bmp));
                         using var f = File.Create(Arg("--out", "render.png"));
@@ -419,7 +437,7 @@ public static class Cli
                 var ctx = Context(eboot, dump);
                 var ent = ModelEntry(ctx, dump, Arg("--shaders", ""));
                 var dr = ModelReader.Read(ent.Archive.ReadDecoded(ent), ent.VirtSize, ent.ResType)[0];
-                var packs = PackIndex.For(dump);
+                var packs = PackIndex.For(dump, ctx.Crypto);
                 var swE = Stopwatch.StartNew();
                 var effects = EffectNames.For(ctx.Crypto, dump);
                 Console.WriteLine($"{effects.Count} effect names ({swE.Elapsed.TotalSeconds:F1} s)");

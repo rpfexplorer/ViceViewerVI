@@ -143,7 +143,9 @@ public static class EffectNames
 
     // Effects whose colour map's alpha is coverage (decals, cut-out leaves and grass); other effects keep data there
     // (standard_dirt: a dirt mask), so they draw opaque.
-    public static bool Blends(string effect) => effect.Contains("decal") || effect.Contains("alpha") || effect.Contains("cutout") || effect.Contains("tree") || effect.Contains("grass");
+    // a vehicle's wiper sweep mask and its stencil against water in the cabin or bed: drawn into masks, never seen
+    public static bool Hidden(string effect) => effect.Contains("wipermask") || effect.Contains("stencil");
+    public static bool Blends(string effect) => effect.Contains("decal") || effect.Contains("alpha") || effect.Contains("cutout") || effect.Contains("tree") || effect.Contains("grass") || effect.Contains("glass");
 
     public static Dictionary<uint, string> For(CryptoContext crypto, string dump) =>
         All.GetOrAdd(dump, d => new Lazy<Dictionary<uint, string>>(() => Read(crypto, d))).Value;

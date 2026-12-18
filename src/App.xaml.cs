@@ -13,10 +13,13 @@ public partial class App : Application
         // every window (main, Properties, extract, viewers) shows the app icon in its title bar
         var icon = System.Windows.Media.Imaging.BitmapFrame.Create(new Uri("pack://application:,,,/app.ico"));
         EventManager.RegisterClassHandler(typeof(Window), FrameworkElement.LoadedEvent, new RoutedEventHandler((s, _) => { if (s is Window w && w.Icon == null) w.Icon = icon; }));
-        // an error in the UI is logged and shown instead of closing the app
+        // an error in the UI is logged and shown instead of closing the app; one on another thread, which does close it,
+        // is logged first
+        static void Log(object e) { try { File.AppendAllText(Path.Combine(Settings.Folder, "errors.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {e}\n\n"); } catch { } }
+        AppDomain.CurrentDomain.UnhandledException += (_, x) => Log(x.ExceptionObject);
         DispatcherUnhandledException += (_, x) =>
         {
-            try { File.AppendAllText(Path.Combine(Settings.Folder, "errors.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {x.Exception}\n\n"); } catch { }
+            Log(x.Exception);
             MessageBox.Show(x.Exception.Message, "Vice Viewer VI", MessageBoxButton.OK, MessageBoxImage.Error);
             x.Handled = true;
         };

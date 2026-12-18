@@ -397,8 +397,8 @@ public partial class MainWindow : Window
         }, ui);
     }
 
-    // drawables and fragments open in the model view; other files by their bytes
-    static string? KindOf(Node n, byte[] head) => n is EntryNode { Entry.ResType: 2 or 3 } ? "model" : Viewers.Kind(n.Name, head);
+    // drawables and fragments open in the model view, characters' kits (type 113) in the outfit view; other files by their bytes
+    static string? KindOf(Node n, byte[] head) => n is EntryNode { Entry.ResType: 2 or 3 } ? "model" : n is EntryNode { Entry.ResType: 113 } ? "outfit" : Viewers.Kind(n.Name, head);
 
     // Reads and parses on a worker thread, then builds the view on the UI thread; a failure shows its message.
     static async Task LoadViewAsync(Node node, string kind, ExplorerContext ctx, CancellationToken ct, Action<FrameworkElement> show)
@@ -415,6 +415,13 @@ public partial class MainWindow : Window
                 {
                     var dr = ModelReader.Read(me.Archive.ReadDecoded(me), me.VirtSize, me.ResType, ctx.Names.Joaat)[0];
                     return () => new ModelView(dr, node.Name, ctx);
+                }
+                if (kind == "outfit" && node is EntryNode { Entry: var ke })
+                {
+                    var kit = new PsoResource(ke.Archive.ReadDecoded(ke));
+                    var outfits = Outfits.List(kit);
+                    if (outfits.Count > 0) return () => new OutfitView(kit, outfits, ctx);
+                    kind = "pso";   // a type 113 resource without outfits: its structures
                 }
                 var data = ReadNode(node, Viewers.MaxBytes)!;
                 return Viewers.Prepare(kind, node.Name, data, ctx, data.Length < NodeSize(node));

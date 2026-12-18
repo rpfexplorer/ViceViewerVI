@@ -34,7 +34,50 @@ public sealed class PackIndex
 {
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<PackIndex>> All = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<ulong, (string pack, PackTexture t)> _map = new();
-    public static PackIndex For(string dump) => All.GetOrAdd(dump, d => new Lazy<PackIndex>(() => new PackIndex(d))).Value;
+    // With crypto, the duplicates table is read too (once per game folder).
+    public static PackIndex For(string dump, CryptoContext? crypto = null)
+    {
+        var p = All.GetOrAdd(dump, d => new Lazy<PackIndex>(() => new PackIndex(d))).Value;
+        if (crypto != null) p.LoadDuplicates(dump, crypto);
+        return p;
+    }
+
+    // textures.rpf's duplicates table (EDUP): u32 count n at +4, then n pairs { u64 hash a model names, u64 hash a pack
+    // holds }. 17,431 pairs in 01.003.000, every second hash in a pack and no first one; models reach their map only
+    // through it on thousands of geometries.
+    // shortcut: textures.rpf only; other archives may hold small tables (a few dozen pairs); scan them if maps stay grey.
+    volatile Dictionary<ulong, ulong>? _alias;
+    readonly object _aliasLock = new();
+    void LoadDuplicates(string dump, CryptoContext crypto)
+    {
+        if (_alias != null) return;
+        lock (_aliasLock)
+        {
+            if (_alias != null) return;
+            var alias = new Dictionary<ulong, ulong>();
+            try
+            {
+                string path = Path.Combine(dump, "textures.rpf");
+                if (GameFs.FileExists(path))
+                {
+                    var a = new Archive(crypto, GameFs.Open(path), "textures.rpf");
+                    foreach (var e in a.Entries.Where(e => e.ResType < 0 && !e.IsDirectoryLike && e.Size >= 8))
+                    {
+                        Formats.Probe(e);
+                        if (e.Magic != "EDUP") continue;
+                        var d = a.ReadDecoded(e);
+                        long n = BinaryPrimitives.ReadUInt32LittleEndian(d.AsSpan(4));
+                        for (long i = 0; i < n && 24 + 16 * i <= d.Length; i++)
+                            alias.TryAdd(BinaryPrimitives.ReadUInt64LittleEndian(d.AsSpan((int)(8 + 16 * i))), BinaryPrimitives.ReadUInt64LittleEndian(d.AsSpan((int)(16 + 16 * i))));
+                    }
+                }
+            }
+            catch { }   // no table: textures are found by their own hash only
+            _alias = alias;
+        }
+    }
+    public int Duplicates => _alias?.Count ?? 0;
+    ulong Stored(ulong hash) => _map.ContainsKey(hash) || _alias is not { } a || !a.TryGetValue(hash, out var s) ? hash : s;
 
     PackIndex(string dump)
     {
@@ -45,11 +88,11 @@ public sealed class PackIndex
     }
 
     public int Count => _map.Count;
-    public bool Has(ulong hash) => _map.ContainsKey(hash);
-    public bool IsSrgb(ulong hash) => _map.TryGetValue(hash, out var v) && v.t.Info.Format is { Srgb: true };
+    public bool Has(ulong hash) => _map.ContainsKey(Stored(hash));
+    public bool IsSrgb(ulong hash) => _map.TryGetValue(Stored(hash), out var v) && v.t.Info.Format is { Srgb: true };
     public bool TryGet(ulong hash, out string pack, out PackTexture t)
     {
-        bool ok = _map.TryGetValue(hash, out var v);
+        bool ok = _map.TryGetValue(Stored(hash), out var v);
         (pack, t) = v;
         return ok;
     }

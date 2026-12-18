@@ -40,7 +40,7 @@ public sealed class ModelView : DockPanel
     readonly PerspectiveCamera _cam = new() { UpDirection = new Vector3D(0, 0, 1), FieldOfView = 40 };
     readonly ComboBox _lod = new() { Width = 170, Margin = new Thickness(4, 0, 4, 0) };
     readonly TextBlock _status = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
-    Point3D _center; double _radius = 1, _yaw = -55, _pitch = 25, _dist = 1;
+    Point3D _center; double _height = 1, _radius = 1, _yaw = -55, _pitch = 25, _dist = 1;
     Point? _drag;
 
     public ModelView(Drawable dr, string name, ExplorerContext? ctx)
@@ -51,7 +51,7 @@ public sealed class ModelView : DockPanel
             if (dr.Lods[l].Count > 0) _lod.Items.Add(new ComboBoxItem { Content = $"{Drawable.LodNames[l]} detail", Tag = l });
         bar.Children.Add(_lod);
         bar.Children.Add(_tex);
-        bar.Children.Add(Viewers.Tool("", "Reset view", (_, _) => { _yaw = -55; _pitch = 25; _dist = _radius * 2.6; Place(); }, "Turns and zooms back to the start (0)"));
+        bar.Children.Add(Viewers.Tool("", "Reset view", (_, _) => { _yaw = -55; _pitch = 25; _dist = StartDistance(); Place(); }, "Turns and zooms back to the start (0)"));
         bar.Children.Add(Viewers.Tool("", "Save OBJ", (_, _) => SaveObj(), "Saves this level of detail as a Wavefront OBJ file"));
         _status.Foreground = Viewers.Res("Dim");
         bar.Children.Add(_status);
@@ -91,7 +91,7 @@ public sealed class ModelView : DockPanel
             {
                 case Key.OemPlus or Key.Add: _dist *= 0.85; break;
                 case Key.OemMinus or Key.Subtract: _dist /= 0.85; break;
-                case Key.D0 or Key.NumPad0: _yaw = -55; _pitch = 25; _dist = _radius * 2.6; break;
+                case Key.D0 or Key.NumPad0: _yaw = -55; _pitch = 25; _dist = StartDistance(); break;
                 case Key.Left: _yaw += 10; break;
                 case Key.Right: _yaw -= 10; break;
                 case Key.Up: _pitch = Math.Min(89, _pitch + 10); break;
@@ -108,10 +108,17 @@ public sealed class ModelView : DockPanel
     readonly HashSet<int> _blend = new();               // shaders whose colour map's alpha is coverage
     readonly Dictionary<int, Brush> _palette = new();   // shader -> its tint palette (vehicle shaders), used instead
     readonly Dictionary<int, Brush> _dirt = new();      // shader -> its dirt layer ("_dirt" effects), drawn over the colour
+    const uint PaintShader = 0x4AA38282, GlassShader = 0xFA9CC069;   // standard_vehicle_2lyr, standard_vehicle_glass
+    // WPF's lighting has highlights but no reflections: a grey specular keeps them from washing the paint out
+    static readonly SpecularMaterial Gloss = Freeze(new SpecularMaterial(new SolidColorBrush(Color.FromRgb(120, 120, 120)), 60));
+    static T Freeze<T>(T f) where T : Freezable { f.Freeze(); return f; }
+    readonly HashSet<int> _hidden = new();   // shaders of meshes the game does not draw as a surface (masks, stencils)
+    List<(ModelGeometry G, bool Tyre)> _wheels = new();   // vehicles: the recipe's rims and tyres, placed on the wheel bones
     readonly Dictionary<int, Brush[]> _layer1 = new();  // shader -> its layer 1 (2-layer effects) per weight eighth, drawn over the colour
 
     sealed record TexSet(Dictionary<int, ulong> colour, HashSet<int> blend, IDictionary<(ulong, bool), Brush> got,
-                         Dictionary<int, Brush> palette, Dictionary<int, Brush> dirt, Dictionary<int, Brush[]> layer1, int wanted);
+                         Dictionary<int, Brush> palette, Dictionary<int, Brush> dirt, Dictionary<int, Brush[]> layer1, int wanted,
+                         List<(ModelGeometry G, bool Tyre)> wheels, HashSet<int> hidden);
 
     Brush? Texture(ModelGeometry g) => _brushes.GetValueOrDefault((_colour.GetValueOrDefault(g.Shader), _blend.Contains(g.Shader)));
 
@@ -135,8 +142,11 @@ public sealed class ModelView : DockPanel
         foreach (var (k, b) in r.palette) _palette[k] = b;
         foreach (var (k, b) in r.dirt) _dirt[k] = b;
         foreach (var (k, b) in r.layer1) _layer1[k] = b;
+        _wheels = r.wheels;
+        _hidden.UnionWith(r.hidden);
         _texNote = r.wanted + r.palette.Count == 0 ? "no colour maps" : $"{r.got.Count} of {r.wanted} textures" + (r.palette.Count > 0 ? $", {r.palette.Count} tint palettes" : "")
-                   + (r.layer1.Count > 0 ? $", {r.layer1.Count} second layers" : "") + (r.dirt.Count > 0 ? $", {r.dirt.Count} dirt layers" : "");
+                   + (r.layer1.Count > 0 ? $", {r.layer1.Count} second layers" : "") + (r.dirt.Count > 0 ? $", {r.dirt.Count} dirt layers" : "")
+                   + (r.wheels.Count > 0 ? ", recipe wheels" : "");
         Show(false);
     }
 
@@ -146,17 +156,25 @@ public sealed class ModelView : DockPanel
         var _dr = dr;
         var shaders = _dr.Lods.SelectMany(l => l).Where(g => g.Uvs != null && g.Shader >= 0 && g.Shader < _dr.Shaders.Count).Select(g => g.Shader).Distinct().ToList();
         {
-            var idx = PackIndex.For(ctx.DumpFolder);
+            var idx = PackIndex.For(ctx.DumpFolder, ctx.Crypto);
             Dictionary<uint, string> effects;
             try { effects = EffectNames.For(ctx.Crypto, ctx.DumpFolder); } catch { effects = new(); }   // no names: all opaque
             // a colour map is a pack texture's name hash, or EmbeddedKey of one of the model's own textures
             var colour = shaders.ToDictionary(s => s, s => _dr.Shaders[s].ColourMapFrom(idx, _dr.Embedded) is var c && c.Embedded is { } e ? EmbeddedKey(e) : c.Texture);
+            foreach (int s in shaders) if (colour[s] == 0) colour[s] = _dr.Shaders[s].SetColourMap(_dr.Shaders[s].Part is { Length: > 0 } pt ? pt : _dr.Name, idx) is var sc and not 0 ? sc
+                                                 : idx.IsSrgb(_dr.Shaders[s].PartColour) ? _dr.Shaders[s].PartColour : 0;   // ped clothes, then the kit state's colour map (skin)
             var blend = shaders.Where(s => effects.TryGetValue(_dr.Shaders[s].Hash, out var n) && EffectNames.Blends(n)).ToHashSet();
+            var hidden = _dr.Lods.SelectMany(l => l).Select(g => g.Shader).Where(s => s >= 0 && s < _dr.Shaders.Count && effects.TryGetValue(_dr.Shaders[s].Hash, out var n) && EffectNames.Hidden(n)).ToHashSet();
             var palette = new Dictionary<int, Brush>();
+            // vehicles (the paint shader standard_vehicle_2lyr): the paint rows take the colour of the vehicle's first
+            // recipe, and its rim and tyre go on the wheel bones
+            var recipe = shaders.Any(s => _dr.Shaders[s].Hash == PaintShader) ? VehicleInfo.First(_dr.Name, ctx.DumpFolder, ctx.Crypto) : null;
+            var paint = recipe?.Paint;
+            var wheels = Wheels.For(_dr, recipe, ctx);
             foreach (int s in shaders)
             {
                 ulong ph = _dr.Shaders[s].Palette(idx);
-                try { if (ph != 0 && idx.TryGet(ph, out var pack, out var t) && t.Info.Format != null) { palette[s] = PaletteBrush(pack, t); colour[s] = 0; } }
+                try { if (ph != 0 && idx.TryGet(ph, out var pack, out var t) && t.Info.Format != null) { palette[s] = PaletteBrush(pack, t, paint); colour[s] = 0; } }
                 catch { }   // no palette: the shader keeps its colour map
             }
             var dirt = new System.Collections.Concurrent.ConcurrentDictionary<int, Brush>();
@@ -200,7 +218,7 @@ public sealed class ModelView : DockPanel
                 }
                 catch { }   // a texture that does not decode stays grey
             });
-            return new TexSet(colour, blend, got, palette, new Dictionary<int, Brush>(dirt), new Dictionary<int, Brush[]>(layer1), want.Count);
+            return new TexSet(colour, blend, got, palette, new Dictionary<int, Brush>(dirt), new Dictionary<int, Brush[]>(layer1), want.Count, wheels, hidden);
         }
     }
 
@@ -216,8 +234,8 @@ public sealed class ModelView : DockPanel
         return bmp;
     }
 
-    // level 0 halved down to 512 px at most, repeating with the UVs; opaque unless its alpha is coverage (WPF has no
-    // alpha test: blended instead).
+    // level 0 halved down to 1024 px at most (the baked layer-1 blends: 512, as each is eight brushes), repeating with
+    // the UVs; opaque unless its alpha is coverage (WPF has no alpha test: blended instead).
     // brush keys of the model's own textures: their texture object's offset, tagged (pack name hashes never have this top byte)
     const ulong EmbeddedTag = 0xee00_0000_0000_0000;
     static ulong EmbeddedKey(TextureInfo e) => EmbeddedTag | (ulong)e.Object;
@@ -229,7 +247,7 @@ public sealed class ModelView : DockPanel
 
     static Brush MakeBrush(byte[] rgba, int w, int h, bool alpha)
     {
-        while (w > 512 && h > 1 || h > 512 && w > 1) (rgba, w, h) = Half(rgba, w, h);
+        while (w > 1024 && h > 1 || h > 1024 && w > 1) (rgba, w, h) = Half(rgba, w, h);
         var b = new ImageBrush(TexturePng.Bitmap(rgba, w, h, alpha))
             { TileMode = TileMode.Tile, ViewportUnits = BrushMappingMode.Absolute, Viewport = new Rect(0, 0, 1, 1) };
         b.Freeze();
@@ -261,11 +279,13 @@ public sealed class ModelView : DockPanel
     }
 
     // The tint palette as a brush. Rows 0-31 are black in the file: paint slots the game fills at run time (the
-    // vehicle's colours), shown here as a neutral grey. Nearest texels, so a vertex's row does not bleed into the next.
-    static Brush PaletteBrush(string pack, PackTexture t)
+    // vehicle's colours), shown here in the vehicle's paint, or a neutral grey. Nearest texels, so a vertex's row does
+    // not bleed into the next.
+    static Brush PaletteBrush(string pack, PackTexture t, (byte R, byte G, byte B)? paint)
     {
         var rgba = TextureDict.Decode(TexturePack.ReadPixels(pack, t), t.Info, 0, 0, out int w, out int h);
-        for (int i = 0; i < Math.Min(32, h) * w; i++) { rgba[4 * i] = rgba[4 * i + 1] = rgba[4 * i + 2] = 165; rgba[4 * i + 3] = 255; }
+        var (pr, pg, pb) = paint ?? ((byte)165, (byte)165, (byte)165);
+        for (int i = 0; i < Math.Min(32, h) * w; i++) { rgba[4 * i] = pr; rgba[4 * i + 1] = pg; rgba[4 * i + 2] = pb; rgba[4 * i + 3] = 255; }
         var b = new ImageBrush(TexturePng.Bitmap(rgba, w, h, false)) { ViewportUnits = BrushMappingMode.Absolute, Viewport = new Rect(0, 0, 1, 1) };
         RenderOptions.SetBitmapScalingMode(b, BitmapScalingMode.NearestNeighbor);
         b.Freeze();
@@ -338,7 +358,7 @@ public sealed class ModelView : DockPanel
 
     void Show(bool reframe)
     {
-        var geos = _dr.Lods[Lod];
+        var geos = _dr.Lods[Lod].Where(g => !_hidden.Contains(g.Shader)).Concat(_wheels.Select(w => w.G)).ToList();
         // shadow proxies (models outside the main pass) only cast shadows: shown only when nothing else is
         if (geos.Any(g => (g.RenderMask & 1) != 0)) geos = geos.Where(g => (g.RenderMask & 1) != 0).ToList();
         var group = new Model3DGroup();
@@ -356,6 +376,12 @@ public sealed class ModelView : DockPanel
                 for (int k = 0; k < 3; k++) { mn[k] = Math.Min(mn[k], g.Positions[i + k]); mx[k] = Math.Max(mx[k], g.Positions[i + k]); }
             }
             mesh.Positions = pos;
+            if (g.Normals is { } nrm)
+            {
+                var nc = new Vector3DCollection(g.VertexCount);
+                for (int i = 0; i < nrm.Length; i += 3) nc.Add(new Vector3D(nrm[i], nrm[i + 1], nrm[i + 2]));
+                mesh.Normals = nc;
+            }
             mesh.TriangleIndices = new Int32Collection(g.Triangles);
             Brush? tex = null;
             if (_tex.IsChecked == true && _palette.TryGetValue(g.Shader, out var pal) && g.Channel1Byte3() is { } rows)
@@ -372,12 +398,15 @@ public sealed class ModelView : DockPanel
                 mesh.TextureCoordinates = uv;
             }
             mesh.Freeze();
-            // untextured: a slightly different grey per geometry, so the parts stand apart
-            byte c = (byte)(170 + (gi++ * 37) % 60);
-            var mat = new DiffuseMaterial(tex ?? new SolidColorBrush(Color.FromRgb(c, c, (byte)(c - 8))));
+            // untextured: a slightly different grey per material, so the parts stand apart (not per geometry: the game cuts
+            // one piece of clothing into many)
+            byte c = _wheels.Any(w => w.Tyre && w.G == g) ? (byte)60 : (byte)(170 + ((g.Shader >= 0 ? g.Shader : gi++) * 37) % 60);
+            Material mat = new DiffuseMaterial(tex ?? new SolidColorBrush(Color.FromRgb(c, c, (byte)(c - 8))));
+            var sh = g.Shader >= 0 && g.Shader < _dr.Shaders.Count ? _dr.Shaders[g.Shader] : null;
+            if (_tex.IsChecked == true && (sh?.Hash is PaintShader or GlassShader || _wheels.Any(w => !w.Tyre && w.G == g)))
+                mat = new MaterialGroup { Children = { mat, Gloss } };   // vehicle paint, glass and rims: highlights where the lights hit
             mat.Freeze();
             group.Children.Add(new GeometryModel3D(mesh, mat) { BackMaterial = mat });
-            var sh = g.Shader >= 0 && g.Shader < _dr.Shaders.Count ? _dr.Shaders[g.Shader] : null;
             if (_tex.IsChecked == true && sh != null && _layer1.TryGetValue(g.Shader, out var l1))
                 overlays.AddRange(LayerOverlays(g, b => l1[b], sh.Layer1OnUv1 ? g.Uvs1 : g.Uvs, sh.Layer1UvScale, (0, 0), g.ChannelByte(12, 0), v => v, 1));
             if (_tex.IsChecked == true && sh != null && _dirt.TryGetValue(g.Shader, out var dirt))
@@ -392,7 +421,8 @@ public sealed class ModelView : DockPanel
         {
             _center = new Point3D((mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2);
             _radius = Math.Max(1e-3, Math.Sqrt(Math.Pow(mx[0] - mn[0], 2) + Math.Pow(mx[1] - mn[1], 2) + Math.Pow(mx[2] - mn[2], 2)) / 2);
-            _dist = _radius * 2.6;
+            _height = mx[2] - mn[2];
+            _dist = StartDistance();
             _cam.NearPlaneDistance = _radius * 0.01; _cam.FarPlaneDistance = _radius * 100;
             Place();
         }
@@ -401,6 +431,15 @@ public sealed class ModelView : DockPanel
     }
 
     // the camera on a sphere round the model's centre
+    // far enough that the bounding sphere mostly fills the view, and a tall model (a character) its whole height: the
+    // field of view is horizontal, so the vertical one is narrower in a wide view
+    double StartDistance()
+    {
+        double aspect = ActualWidth > 0 && ActualHeight > 0 ? ActualWidth / ActualHeight : 1.5;
+        double vfov = 2 * Math.Atan(Math.Tan(_cam.FieldOfView * Math.PI / 360) / aspect);
+        return Math.Max(_radius * 2.6, 1.15 * _height / 2 / Math.Tan(vfov / 2) + _radius * 0.5);
+    }
+
     void Place()
     {
         double y = _yaw * Math.PI / 180, p = _pitch * Math.PI / 180;
